@@ -1,0 +1,182 @@
+name: Treinar a voz nando
+
+# Como usar: aba Actions, escolha "Treinar a voz nando", toque em Run workflow UMA vez só.
+# Cada rodada treina por cerca de 4 horas e meia e salva o progresso.
+# No fim da rodada ela começa a próxima sozinha, até completar o total de rodadas.
+# A cada rodada sai um áudio de teste e o modelo da voz na versão "voz-nando".
+
+on:
+  workflow_dispatch:
+    inputs:
+      rodada:
+        description: "Número desta rodada (deixe 1 na primeira vez)"
+        default: "1"
+      total:
+        description: "Quantas rodadas ao todo"
+        default: "8"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: treino-nando
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  RODADA: ${{ github.event.inputs.rodada }}
+  TOTAL: ${{ github.event.inputs.total }}
+
+jobs:
+  treinar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Liberar espaço no disco
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Instalar Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Instalar o Piper de treino
+        run: |
+          set -e
+          git clone --depth 1 https://github.com/rhasspy/piper.git piper
+          python -m pip install "pip<24.1" wheel setuptools
+          pip install torch==1.13.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install "numpy<2" "cython>=0.29,<1" "librosa>=0.9.2,<1" \
+            "pytorch-lightning~=1.7.7" "torchmetrics==0.11.4" \
+            "piper-phonemize==1.1.0" "onnxruntime>=1.11" onnx sherpa-onnx soundfile
+          cd piper/src/python
+          pip install -e . --no-deps
+          bash build_monotonic_align.sh
+
+      - name: Baixar as frases do nando
+        run: |
+          set -e
+          mkdir -p dados && cd dados
+          gh release download treino-nando -p "Treino_nando_*.zip" -O treino.zip
+          unzip -q treino.zip
+          rm treino.zip
+          echo "Frases: $(wc -l < metadata.csv)"
+          ls wavs | wc -l
+
+      - name: Preparar as frases (fonemas)
+        run: |
+          set -e
+          python -m piper_train.preprocess \
+            --language pt-br \
+            --input-dir dados \
+            --output-dir treino \
+            --dataset-format ljspeech \
+            --single-speaker \
+            --sample-rate 22050
+          ls -la treino
+
+      - name: Pegar o ponto de partida
+        run: |
+          set -e
+          mkdir -p ponto
+          if gh release download treino-nando-progresso -p "progresso.ckpt" -D ponto 2>/dev/null; then
+            echo "Continuando do progresso salvo."
+          else
+            echo "Primeira rodada: começando da voz Faber."
+            ARQ=$(curl -sL "https://huggingface.co/api/datasets/rhasspy/piper-checkpoints/tree/main/pt/pt_BR/faber/medium" \
+              | python -c "import sys,json; print([f['path'] for f in json.load(sys.stdin) if f['path'].endswith('.ckpt')][0])")
+            echo "Arquivo base: $ARQ"
+            ARQ_URL=$(python -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$ARQ")
+            curl -L --fail -o ponto/progresso.ckpt "https://huggingface.co/datasets/rhasspy/piper-checkpoints/resolve/main/$ARQ_URL"
+          fi
+          ls -la ponto
+
+      - name: Treinar (cerca de 4 horas e meia)
+        run: |
+          timeout -s INT -k 10m 270m python -m piper_train \
+            --dataset-dir treino \
+            --accelerator cpu \
+            --devices 1 \
+            --batch-size 16 \
+            --validation-split 0 \
+            --num-test-examples 0 \
+            --max_epochs 100000 \
+            --resume_from_checkpoint ponto/progresso.ckpt \
+            --checkpoint-epochs 1 \
+            --precision 32 \
+            --quality medium || echo "Rodada encerrada pelo tempo, como planejado."
+          ls -la treino/lightning_logs/*/checkpoints/ || true
+
+      - name: Salvar o progresso
+        run: |
+          set -e
+          NOVO=$(ls -t treino/lightning_logs/*/checkpoints/*.ckpt 2>/dev/null | head -1 || true)
+          if [ -z "$NOVO" ]; then
+            echo "Nenhuma época completa nesta rodada. Mantendo o progresso anterior."
+            echo "CKPT=ponto/progresso.ckpt" >> $GITHUB_ENV
+            exit 0
+          fi
+          echo "Novo progresso: $NOVO"
+          cp "$NOVO" progresso.ckpt
+          gh release view treino-nando-progresso >/dev/null 2>&1 || \
+            gh release create treino-nando-progresso --title "Progresso do treino nando" --notes "Arquivo de progresso usado entre as rodadas. Não apague." --prerelease
+          gh release upload treino-nando-progresso progresso.ckpt --clobber
+          echo "CKPT=progresso.ckpt" >> $GITHUB_ENV
+          echo "EPOCA=$(basename "$NOVO")" >> $GITHUB_ENV
+
+      - name: Gerar o modelo da voz e o áudio de teste
+        run: |
+          set -e
+          python -m piper_train.export_onnx "$CKPT" nando.onnx
+          cat > meta.py <<'PY_EOF'
+          import onnx, sys
+          m = onnx.load(sys.argv[1])
+          meta = {"model_type": "vits", "comment": "piper", "language": "Portuguese",
+                  "voice": "pt-br", "has_espeak": "1", "n_speakers": "1", "sample_rate": "22050"}
+          del m.metadata_props[:]
+          for k, v in meta.items():
+              p = m.metadata_props.add(); p.key = k; p.value = v
+          onnx.save(m, sys.argv[1])
+          PY_EOF
+          python meta.py nando.onnx
+          curl -L --fail -o faber.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-pt_BR-faber-medium.tar.bz2
+          tar xjf faber.tar.bz2
+          cp vits-piper-pt_BR-faber-medium/tokens.txt tokens.txt
+          cat > teste.py <<'PY_EOF'
+          import sherpa_onnx, soundfile as sf
+          cfg = sherpa_onnx.OfflineTtsConfig(model=sherpa_onnx.OfflineTtsModelConfig(
+              vits=sherpa_onnx.OfflineTtsVitsModelConfig(
+                  model="nando.onnx", tokens="tokens.txt",
+                  data_dir="vits-piper-pt_BR-faber-medium/espeak-ng-data"),
+              num_threads=2))
+          tts = sherpa_onnx.OfflineTts(cfg)
+          texto = ("Olá! Eu sou a voz nando, treinada no Variante de Voz TTS, diferente dos normais. "
+                   "Botão. Marcado. Não marcado. Mensagem nova do WhatsApp. "
+                   "Bateria em oitenta por cento. Hoje é quarta-feira, nove de dezembro.")
+          a = tts.generate(texto, sid=0, speed=1.0)
+          sf.write("teste.wav", a.samples, samplerate=a.sample_rate, subtype="PCM_16")
+          print("Áudio de teste pronto")
+          PY_EOF
+          python teste.py
+          cp teste.wav "teste-rodada-$RODADA.wav"
+
+      - name: Publicar a voz desta rodada
+        run: |
+          set -e
+          gh release view voz-nando >/dev/null 2>&1 || \
+            gh release create voz-nando --title "Voz nando" --notes "Modelo da voz nando e um áudio de teste de cada rodada do treino."
+          gh release upload voz-nando nando.onnx tokens.txt "teste-rodada-$RODADA.wav" --clobber
+          echo "Rodada $RODADA de $TOTAL concluída. ${EPOCA:-}"
+
+      - name: Começar a próxima rodada
+        run: |
+          if [ "$RODADA" -lt "$TOTAL" ]; then
+            gh workflow run treinar_nando.yml -f rodada=$((RODADA + 1)) -f total=$TOTAL
+            echo "Próxima rodada: $((RODADA + 1))"
+          else
+            echo "Treino completo: $TOTAL rodadas."
+          fi
