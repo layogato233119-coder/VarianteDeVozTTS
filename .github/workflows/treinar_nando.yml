@@ -56,6 +56,29 @@ jobs:
           cd piper/src/python
           pip install -e . --no-deps
           bash build_monotonic_align.sh
+          python - <<'PY_EOF'
+          import re
+          p = "piper_train/__main__.py"
+          s = open(p, encoding="utf-8").read()
+          if "PIPER_INIT" not in s:
+              m = re.search(r"^([ \t]+)trainer\.fit\(model\)", s, re.M)
+              ind = m.group(1)
+              bloco = "\n".join(ind + l for l in [
+                  "import os as _os, torch as _torch",
+                  "_ini = _os.environ.get('PIPER_INIT')",
+                  "if _ini:",
+                  "    _sd = _torch.load(_ini, map_location='cpu')['state_dict']",
+                  "    _own = model.state_dict()",
+                  "    _ok = {k: v for k, v in _sd.items() if k in _own and _own[k].shape == v.shape}",
+                  "    print('Pesos da voz base aproveitados:', len(_ok), 'de', len(_own))",
+                  "    if len(_ok) < len(_own) * 0.9:",
+                  "        raise SystemExit('A voz base nao combina com o modelo de treino')",
+                  "    model.load_state_dict(_ok, strict=False)",
+              ]) + "\n"
+              s = s[:m.start()] + bloco + s[m.start():]
+              open(p, "w", encoding="utf-8").write(s)
+          print("Ajuste da voz base pronto")
+          PY_EOF
           cd ../../..
           python -c "import piper_train.vits.lightning, piper_train.vits.monotonic_align; print('Piper de treino pronto')"
 
@@ -93,13 +116,21 @@ jobs:
               | python -c "import sys,json; print([f['path'] for f in json.load(sys.stdin) if f['path'].endswith('.ckpt')][0])")
             echo "Arquivo base: $ARQ"
             ARQ_URL=$(python -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$ARQ")
-            curl -L --fail -o ponto/progresso.ckpt "https://huggingface.co/datasets/rhasspy/piper-checkpoints/resolve/main/$ARQ_URL"
+            curl -L --fail -o ponto/base.ckpt "https://huggingface.co/datasets/rhasspy/piper-checkpoints/resolve/main/$ARQ_URL"
           fi
           ls -la ponto
 
       - name: Treinar (cerca de 4 horas e meia)
         shell: bash {0}
         run: |
+          if [ -f ponto/progresso.ckpt ]; then
+            PARTIDA="--resume_from_checkpoint ponto/progresso.ckpt"
+            echo "Continuando do progresso salvo."
+          else
+            PARTIDA=""
+            export PIPER_INIT=ponto/base.ckpt
+            echo "Começando da voz Faber."
+          fi
           timeout -s INT -k 10m 270m python -m piper_train \
             --dataset-dir treino \
             --accelerator cpu \
@@ -108,7 +139,7 @@ jobs:
             --validation-split 0 \
             --num-test-examples 0 \
             --max_epochs 100000 \
-            --resume_from_checkpoint ponto/progresso.ckpt \
+            $PARTIDA \
             --checkpoint-epochs 1 \
             --precision 32 \
             --quality medium
@@ -126,9 +157,13 @@ jobs:
           set -e
           NOVO=$(ls -t treino/lightning_logs/*/checkpoints/*.ckpt 2>/dev/null | head -1 || true)
           if [ -z "$NOVO" ]; then
-            echo "Nenhuma época completa nesta rodada. Mantendo o progresso anterior."
-            echo "CKPT=ponto/progresso.ckpt" >> $GITHUB_ENV
-            exit 0
+            if [ -f ponto/progresso.ckpt ]; then
+              echo "Nenhuma época completa nesta rodada. Mantendo o progresso anterior."
+              echo "CKPT=ponto/progresso.ckpt" >> $GITHUB_ENV
+              exit 0
+            fi
+            echo "Nenhuma época completa na primeira rodada."
+            exit 1
           fi
           echo "Novo progresso: $NOVO"
           cp "$NOVO" progresso.ckpt
