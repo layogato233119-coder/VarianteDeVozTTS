@@ -1,0 +1,341 @@
+name: Treinar voz
+
+# Treino genérico, para qualquer voz. O Paulão Clone começa este treino sozinho,
+# pelo botão "Enviar para treinar". Também dá para rodar à mão: aba Actions,
+# "Treinar voz", Run workflow, com o nome da voz e o nome do pacote.
+# Cada rodada treina por cerca de 4 horas e meia, salva o progresso e começa a próxima.
+# A cada rodada sai um áudio de teste e o modelo na versão "voz-<nome da voz>".
+# Quando a última rodada termina, a compilação do motor Variante começa sozinha.
+
+on:
+  workflow_dispatch:
+    inputs:
+      voz:
+        description: "Nome da voz, só letras minúsculas e números (exemplo: nando)"
+        required: true
+      pacote:
+        description: "Nome do pacote de treino na versão treino-<voz> (exemplo: Treino_nando_v2.zip)"
+        required: true
+      rodada:
+        description: "Número desta rodada (deixe 1 na primeira vez)"
+        default: "1"
+      total:
+        description: "Quantas rodadas ao todo"
+        default: "8"
+
+run-name: "Treinar a voz ${{ github.event.inputs.voz }}, rodada ${{ github.event.inputs.rodada }} de ${{ github.event.inputs.total }}"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: treino-${{ github.event.inputs.voz }}
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  RODADA: ${{ github.event.inputs.rodada }}
+  TOTAL: ${{ github.event.inputs.total }}
+  VOZ: ${{ github.event.inputs.voz }}
+  PACOTE: ${{ github.event.inputs.pacote }}
+  OMP_NUM_THREADS: "4"
+  MKL_NUM_THREADS: "4"
+
+jobs:
+  treinar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Liberar espaço no disco
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Instalar Python 3.10
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.10'
+
+      - name: Instalar o Piper de treino
+        run: |
+          set -e
+          git clone --depth 1 https://github.com/rhasspy/piper.git piper
+          python -m pip install "pip<24.1" wheel setuptools
+          pip install torch==1.13.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install "numpy<2" "cython>=0.29,<1" "librosa>=0.9.2,<1" \
+            "pytorch-lightning~=1.7.7" "torchmetrics==0.11.4" \
+            "piper-phonemize==1.1.0" "onnxruntime>=1.11" onnx "sherpa-onnx==1.13.8" soundfile six tensorboard
+          pip install faster-whisper || echo "Transcrição indisponível agora; só faz falta para áudio importado."
+          cd piper/src/python
+          pip install -e . --no-deps
+          bash build_monotonic_align.sh
+          python - <<'PY_EOF'
+          import re
+          p = "piper_train/__main__.py"
+          s = open(p, encoding="utf-8").read()
+          if "PIPER_INIT" not in s:
+              m = re.search(r"^([ \t]+)trainer\.fit\(model\)", s, re.M)
+              ind = m.group(1)
+              bloco = "\n".join(ind + l for l in [
+                  "import os as _os, torch as _torch",
+                  "_ini = _os.environ.get('PIPER_INIT')",
+                  "if _ini:",
+                  "    _sd = _torch.load(_ini, map_location='cpu')['state_dict']",
+                  "    _own = model.state_dict()",
+                  "    _ok = {k: v for k, v in _sd.items() if k in _own and _own[k].shape == v.shape}",
+                  "    print('Pesos da voz base aproveitados:', len(_ok), 'de', len(_own))",
+                  "    if len(_ok) < len(_own) * 0.9:",
+                  "        raise SystemExit('A voz base nao combina com o modelo de treino')",
+                  "    model.load_state_dict(_ok, strict=False)",
+              ]) + "\n"
+              s = s[:m.start()] + bloco + s[m.start():]
+              open(p, "w", encoding="utf-8").write(s)
+          print("Ajuste da voz base pronto")
+          PY_EOF
+          cd ../../..
+          python -c "import piper_train.vits.lightning, piper_train.vits.monotonic_align; print('Piper de treino pronto')"
+
+      - name: Conferir o nome da voz
+        run: |
+          if ! echo "$VOZ" | grep -Eq '^[a-z0-9][a-z0-9-]{0,39}$'; then
+            echo "::error::O nome da voz deve ter só letras minúsculas sem acento, números e hífen. Recebi: $VOZ"
+            exit 1
+          fi
+          echo "Voz: $VOZ. Pacote: $PACOTE. Rodada $RODADA de $TOTAL."
+
+      - name: Baixar o pacote de treino
+        run: |
+          set -e
+          mkdir -p dados && cd dados
+          gh release download "treino-$VOZ" -p "$PACOTE" -O treino.zip
+          unzip -q -o treino.zip
+          rm treino.zip
+          echo "Linhas no metadata.csv: $(wc -l < metadata.csv)"
+          echo "Áudios: $(ls wavs | wc -l)"
+          cat info.txt 2>/dev/null || true
+
+      - name: Escrever o texto dos pedaços de áudio importado (transcrição)
+        run: |
+          set -e
+          cd dados
+          VAZIAS=$(awk -F'|' 'NF<2 || $2==""' metadata.csv | wc -l)
+          echo "Pedaços sem texto: $VAZIAS"
+          if [ "$VAZIAS" -eq 0 ]; then
+            echo "Todas as frases já têm texto."
+            exit 0
+          fi
+          if gh release download "treino-$VOZ-progresso" -p "metadata_transcrito.csv" -O metadata_transcrito.csv 2>/dev/null; then
+            echo "Usando a transcrição feita na primeira rodada."
+            cp metadata_transcrito.csv metadata.csv
+            exit 0
+          fi
+          cat > transcrever.py <<'PY_EOF'
+          import os, sys, time
+          from faster_whisper import WhisperModel
+          linhas = [l.rstrip("\n") for l in open("metadata.csv", encoding="utf-8") if l.strip()]
+          modelo = WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=4)
+          saida, feitos, jogados, inicio = [], 0, 0, time.time()
+          for i, l in enumerate(linhas):
+              partes = l.split("|", 1)
+              ident = partes[0]
+              texto = partes[1].strip() if len(partes) > 1 else ""
+              if not texto:
+                  arq = os.path.join("wavs", ident + ".wav")
+                  if not os.path.exists(arq):
+                      jogados += 1
+                      continue
+                  segs, _ = modelo.transcribe(arq, language="pt", beam_size=5, vad_filter=False,
+                                              condition_on_previous_text=False)
+                  texto = " ".join(s.text.strip() for s in segs).strip().replace("|", ",")
+                  feitos += 1
+              if len(texto) < 3:
+                  jogados += 1
+                  continue
+              saida.append(ident + "|" + texto)
+              if (i + 1) % 50 == 0:
+                  print(f"{i + 1} de {len(linhas)} conferidos, {time.time() - inicio:.0f} s", flush=True)
+          open("metadata.csv", "w", encoding="utf-8").write("\n".join(saida) + "\n")
+          print(f"Transcritos: {feitos}. Jogados fora sem texto: {jogados}. Frases para o treino: {len(saida)}")
+          PY_EOF
+          python transcrever.py
+          cp metadata.csv metadata_transcrito.csv
+          gh release view "treino-$VOZ-progresso" >/dev/null 2>&1 || \
+            gh release create "treino-$VOZ-progresso" --title "Progresso do treino $VOZ" --notes "Arquivos usados entre as rodadas. Não apague." --prerelease
+          gh release upload "treino-$VOZ-progresso" metadata_transcrito.csv --clobber
+
+      - name: Preparar as frases (fonemas)
+        run: |
+          set -e
+          python -m piper_train.preprocess \
+            --language pt-br \
+            --input-dir dados \
+            --output-dir treino \
+            --dataset-format ljspeech \
+            --single-speaker \
+            --sample-rate 22050
+          ls -la treino
+
+      - name: Pegar o ponto de partida
+        run: |
+          set -e
+          mkdir -p ponto
+          if gh release download "treino-$VOZ-progresso" -p "progresso.ckpt" -D ponto 2>/dev/null; then
+            echo "Continuando do progresso salvo."
+          else
+            echo "Primeira rodada: começando da voz Faber."
+            ARQ=$(curl -sL "https://huggingface.co/api/datasets/rhasspy/piper-checkpoints/tree/main/pt/pt_BR/faber/medium" \
+              | python -c "import sys,json; print([f['path'] for f in json.load(sys.stdin) if f['path'].endswith('.ckpt')][0])")
+            echo "Arquivo base: $ARQ"
+            ARQ_URL=$(python -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$ARQ")
+            curl -L --fail -o ponto/base.ckpt "https://huggingface.co/datasets/rhasspy/piper-checkpoints/resolve/main/$ARQ_URL"
+          fi
+          ls -la ponto
+
+      - name: Treinar (cerca de 4 horas e meia)
+        shell: bash {0}
+        run: |
+          if [ -f ponto/progresso.ckpt ]; then
+            PARTIDA="--resume_from_checkpoint ponto/progresso.ckpt"
+            echo "Continuando do progresso salvo."
+          else
+            PARTIDA=""
+            export PIPER_INIT=ponto/base.ckpt
+            echo "Começando da voz Faber."
+          fi
+          timeout -s INT -k 3m 265m python -m piper_train \
+            --dataset-dir treino \
+            --accelerator cpu \
+            --devices 1 \
+            --batch-size 16 \
+            --validation-split 0 \
+            --num-test-examples 0 \
+            --max_epochs 100000 \
+            $PARTIDA \
+            --checkpoint-epochs 1 \
+            --precision 32 \
+            --quality medium
+          CODIGO=$?
+          echo "Código de saída: $CODIGO"
+          if ls treino/lightning_logs/*/checkpoints/*.ckpt >/dev/null 2>&1; then
+            echo "Há voltas completas salvas. Seguindo para salvar o progresso."
+          elif [ "$CODIGO" -ne 0 ] && [ "$CODIGO" -ne 124 ] && [ "$CODIGO" -ne 130 ] && [ "$CODIGO" -ne 137 ]; then
+            echo "O treino parou com erro."
+            exit 1
+          fi
+          echo "Rodada encerrada pelo tempo, como planejado."
+          ls -la treino/lightning_logs/*/checkpoints/ || true
+
+      - name: Salvar o progresso
+        run: |
+          set -e
+          NOVO=$(ls -t treino/lightning_logs/*/checkpoints/*.ckpt 2>/dev/null | head -1 || true)
+          if [ -z "$NOVO" ]; then
+            if [ -f ponto/progresso.ckpt ]; then
+              echo "Nenhuma época completa nesta rodada. Mantendo o progresso anterior."
+              echo "CKPT=ponto/progresso.ckpt" >> $GITHUB_ENV
+              exit 0
+            fi
+            echo "Nenhuma época completa na primeira rodada."
+            exit 1
+          fi
+          echo "Novo progresso: $NOVO"
+          cp "$NOVO" progresso.ckpt
+          gh release view "treino-$VOZ-progresso" >/dev/null 2>&1 || \
+            gh release create "treino-$VOZ-progresso" --title "Progresso do treino $VOZ" --notes "Arquivos usados entre as rodadas. Não apague." --prerelease
+          gh release upload "treino-$VOZ-progresso" progresso.ckpt --clobber
+          echo "CKPT=progresso.ckpt" >> $GITHUB_ENV
+          echo "EPOCA=$(basename "$NOVO")" >> $GITHUB_ENV
+
+      - name: Gerar o modelo da voz
+        run: |
+          set -e
+          python -m piper_train.export_onnx "$CKPT" "$VOZ.onnx"
+          curl -L --fail -o faber.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-pt_BR-faber-medium.tar.bz2
+          tar xjf faber.tar.bz2
+          cp vits-piper-pt_BR-faber-medium/tokens.txt tokens.txt
+          cp treino/config.json "$VOZ.onnx.json"
+          cat > meta.py <<'PY_EOF'
+          import onnx, sys
+          base = onnx.load(sys.argv[2], load_external_data=False)
+          m = onnx.load(sys.argv[1])
+          del m.metadata_props[:]
+          for p in base.metadata_props:
+              q = m.metadata_props.add(); q.key = p.key; q.value = p.value
+          print("Informações copiadas da voz Faber:", {p.key: p.value for p in m.metadata_props})
+          onnx.save(m, sys.argv[1])
+          PY_EOF
+          FABER_ONNX=$(ls vits-piper-pt_BR-faber-medium/*.onnx | head -1)
+          echo "Modelo Faber de referência: $FABER_ONNX"
+          python meta.py "$VOZ.onnx" "$FABER_ONNX"
+
+      - name: Gerar o áudio de teste
+        continue-on-error: true
+        run: |
+          cat > teste.py <<'PY_EOF'
+          import json, numpy as np, soundfile as sf
+          import os
+          voz = os.environ["VOZ"]
+          texto = ("Olá! Eu sou a voz " + voz + ", treinada no Variante de Voz TTS, diferente dos normais. "
+                   "Botão. Marcado. Não marcado. Mensagem nova do WhatsApp. "
+                   "Bateria em oitenta por cento. Hoje é quinta-feira, dez de dezembro.")
+          feito = False
+          try:
+              import sherpa_onnx
+              cfg = sherpa_onnx.OfflineTtsConfig(model=sherpa_onnx.OfflineTtsModelConfig(
+                  vits=sherpa_onnx.OfflineTtsVitsModelConfig(
+                      model=voz + ".onnx", tokens="tokens.txt",
+                      data_dir="vits-piper-pt_BR-faber-medium/espeak-ng-data"),
+                  num_threads=2))
+              a = sherpa_onnx.OfflineTts(cfg).generate(texto, sid=0, speed=1.0)
+              if len(a.samples) > 0:
+                  sf.write("teste.wav", np.array(a.samples, dtype=np.float32), 22050, subtype="PCM_16")
+                  print("Áudio de teste feito pelo motor sherpa-onnx, o mesmo do aplicativo")
+                  feito = True
+          except Exception as e:
+              print("sherpa-onnx não leu:", e)
+          if not feito:
+              import onnxruntime as ort
+              from piper_phonemize import phonemize_espeak
+              cfg = json.load(open(voz + ".onnx.json"))
+              mapa = cfg["phoneme_id_map"]
+              ids = list(mapa["^"]) + list(mapa["_"])
+              for frase in phonemize_espeak(texto, "pt-br"):
+                  for f in frase:
+                      if f in mapa:
+                          ids += list(mapa[f]) + list(mapa["_"])
+              ids += list(mapa["$"])
+              s = ort.InferenceSession(voz + ".onnx")
+              x = np.array([ids], dtype=np.int64)
+              y = s.run(None, {"input": x, "input_lengths": np.array([x.shape[1]], dtype=np.int64),
+                               "scales": np.array([0.667, 1.0, 0.8], dtype=np.float32)})[0]
+              sf.write("teste.wav", y.squeeze().astype(np.float32), 22050, subtype="PCM_16")
+              print("Áudio de teste feito direto pelo modelo")
+          PY_EOF
+          python teste.py
+          cp teste.wav "teste-rodada-$RODADA.wav"
+
+      - name: Publicar a voz desta rodada
+        run: |
+          set -e
+          gh release view "voz-$VOZ" >/dev/null 2>&1 || \
+            gh release create "voz-$VOZ" --title "Voz $VOZ" --notes "Modelo da voz $VOZ e um áudio de teste de cada rodada do treino." --latest=false
+          ARQS="$VOZ.onnx $VOZ.onnx.json tokens.txt"
+          [ -f "teste-rodada-$RODADA.wav" ] && ARQS="$ARQS teste-rodada-$RODADA.wav"
+          gh release upload "voz-$VOZ" $ARQS --clobber
+          echo "Rodada $RODADA de $TOTAL concluída. ${EPOCA:-}"
+
+      - name: Começar a próxima rodada ou compilar o motor
+        run: |
+          if [ "$RODADA" -lt "$TOTAL" ]; then
+            gh workflow run treinar_voz.yml -f voz="$VOZ" -f pacote="$PACOTE" -f rodada=$((RODADA + 1)) -f total=$TOTAL
+            echo "Próxima rodada: $((RODADA + 1))"
+          else
+            echo "Treino completo: $TOTAL rodadas."
+            if gh workflow run compilar_variante_auto.yml -f motivo="Voz $VOZ treinada, $TOTAL rodadas"; then
+              echo "Compilação do motor Variante iniciada."
+            else
+              echo "::warning::Não achei o compilar_variante_auto.yml. Compile o motor à mão."
+            fi
+          fi
