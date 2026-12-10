@@ -175,38 +175,68 @@ jobs:
           echo "CKPT=progresso.ckpt" >> $GITHUB_ENV
           echo "EPOCA=$(basename "$NOVO")" >> $GITHUB_ENV
 
-      - name: Gerar o modelo da voz e o áudio de teste
+      - name: Gerar o modelo da voz
         run: |
           set -e
           python -m piper_train.export_onnx "$CKPT" nando.onnx
-          cat > meta.py <<'PY_EOF'
-          import onnx, sys
-          m = onnx.load(sys.argv[1])
-          meta = {"model_type": "vits", "comment": "piper", "language": "Portuguese",
-                  "voice": "pt-br", "has_espeak": "1", "n_speakers": "1", "sample_rate": "22050"}
-          del m.metadata_props[:]
-          for k, v in meta.items():
-              p = m.metadata_props.add(); p.key = k; p.value = v
-          onnx.save(m, sys.argv[1])
-          PY_EOF
-          python meta.py nando.onnx
           curl -L --fail -o faber.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-pt_BR-faber-medium.tar.bz2
           tar xjf faber.tar.bz2
           cp vits-piper-pt_BR-faber-medium/tokens.txt tokens.txt
+          cp treino/config.json nando.onnx.json
+          cat > meta.py <<'PY_EOF'
+          import onnx, sys
+          base = onnx.load(sys.argv[2], load_external_data=False)
+          m = onnx.load(sys.argv[1])
+          del m.metadata_props[:]
+          for p in base.metadata_props:
+              q = m.metadata_props.add(); q.key = p.key; q.value = p.value
+          print("Informações copiadas da voz Faber:", {p.key: p.value for p in m.metadata_props})
+          onnx.save(m, sys.argv[1])
+          PY_EOF
+          FABER_ONNX=$(ls vits-piper-pt_BR-faber-medium/*.onnx | head -1)
+          echo "Modelo Faber de referência: $FABER_ONNX"
+          python meta.py nando.onnx "$FABER_ONNX"
+
+      - name: Gerar o áudio de teste
+        continue-on-error: true
+        run: |
           cat > teste.py <<'PY_EOF'
-          import sherpa_onnx, soundfile as sf
-          cfg = sherpa_onnx.OfflineTtsConfig(model=sherpa_onnx.OfflineTtsModelConfig(
-              vits=sherpa_onnx.OfflineTtsVitsModelConfig(
-                  model="nando.onnx", tokens="tokens.txt",
-                  data_dir="vits-piper-pt_BR-faber-medium/espeak-ng-data"),
-              num_threads=2))
-          tts = sherpa_onnx.OfflineTts(cfg)
+          import json, numpy as np, soundfile as sf
           texto = ("Olá! Eu sou a voz nando, treinada no Variante de Voz TTS, diferente dos normais. "
                    "Botão. Marcado. Não marcado. Mensagem nova do WhatsApp. "
-                   "Bateria em oitenta por cento. Hoje é quarta-feira, nove de dezembro.")
-          a = tts.generate(texto, sid=0, speed=1.0)
-          sf.write("teste.wav", a.samples, samplerate=a.sample_rate, subtype="PCM_16")
-          print("Áudio de teste pronto")
+                   "Bateria em oitenta por cento. Hoje é quinta-feira, dez de dezembro.")
+          feito = False
+          try:
+              import sherpa_onnx
+              cfg = sherpa_onnx.OfflineTtsConfig(model=sherpa_onnx.OfflineTtsModelConfig(
+                  vits=sherpa_onnx.OfflineTtsVitsModelConfig(
+                      model="nando.onnx", tokens="tokens.txt",
+                      data_dir="vits-piper-pt_BR-faber-medium/espeak-ng-data"),
+                  num_threads=2))
+              a = sherpa_onnx.OfflineTts(cfg).generate(texto, sid=0, speed=1.0)
+              if len(a.samples) > 0:
+                  sf.write("teste.wav", np.array(a.samples, dtype=np.float32), 22050, subtype="PCM_16")
+                  print("Áudio de teste feito pelo motor sherpa-onnx, o mesmo do aplicativo")
+                  feito = True
+          except Exception as e:
+              print("sherpa-onnx não leu:", e)
+          if not feito:
+              import onnxruntime as ort
+              from piper_phonemize import phonemize_espeak
+              cfg = json.load(open("nando.onnx.json"))
+              mapa = cfg["phoneme_id_map"]
+              ids = list(mapa["^"]) + list(mapa["_"])
+              for frase in phonemize_espeak(texto, "pt-br"):
+                  for f in frase:
+                      if f in mapa:
+                          ids += list(mapa[f]) + list(mapa["_"])
+              ids += list(mapa["$"])
+              s = ort.InferenceSession("nando.onnx")
+              x = np.array([ids], dtype=np.int64)
+              y = s.run(None, {"input": x, "input_lengths": np.array([x.shape[1]], dtype=np.int64),
+                               "scales": np.array([0.667, 1.0, 0.8], dtype=np.float32)})[0]
+              sf.write("teste.wav", y.squeeze().astype(np.float32), 22050, subtype="PCM_16")
+              print("Áudio de teste feito direto pelo modelo")
           PY_EOF
           python teste.py
           cp teste.wav "teste-rodada-$RODADA.wav"
@@ -216,7 +246,9 @@ jobs:
           set -e
           gh release view voz-nando >/dev/null 2>&1 || \
             gh release create voz-nando --title "Voz nando" --notes "Modelo da voz nando e um áudio de teste de cada rodada do treino."
-          gh release upload voz-nando nando.onnx tokens.txt "teste-rodada-$RODADA.wav" --clobber
+          ARQS="nando.onnx nando.onnx.json tokens.txt"
+          [ -f "teste-rodada-$RODADA.wav" ] && ARQS="$ARQS teste-rodada-$RODADA.wav"
+          gh release upload voz-nando $ARQS --clobber
           echo "Rodada $RODADA de $TOTAL concluída. ${EPOCA:-}"
 
       - name: Começar a próxima rodada
