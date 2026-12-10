@@ -24,7 +24,7 @@ jobs:
       LC_ALL: C.UTF-8
     steps:
       - name: Instalar o Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -718,7 +718,8 @@ jobs:
       - name: Baixar o motor sherpa-onnx e os dados de pronúncia
         run: |
           set -e
-          TAG=$(curl -fsSL "https://api.github.com/repos/k2-fsa/sherpa-onnx/releases?per_page=30" | python3 -c "import sys,json,re; rs=json.load(sys.stdin); print(next(r['tag_name'] for r in rs if re.match(r'^v\d+\.\d+\.\d+$', r['tag_name']) and not r['prerelease'] and not r['draft']))")
+          # Versão fixa: a 2.0 do sherpa-onnx tirou o espeak-ng, que as vozes Piper precisam.
+          TAG=v1.13.8
           echo "Versão do sherpa-onnx: $TAG"
           curl -fsSL -o android.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/$TAG/sherpa-onnx-$TAG-android.tar.bz2"
           mkdir -p tmp_android
@@ -742,7 +743,7 @@ jobs:
           python-version: '3.11'
 
       - name: Instalar o testador de vozes
-        run: python3 -m pip install --quiet sherpa-onnx onnx
+        run: python3 -m pip install --quiet "sherpa-onnx==1.13.8" onnx
 
       - name: Colocar as vozes treinadas dentro do aplicativo
         run: |
