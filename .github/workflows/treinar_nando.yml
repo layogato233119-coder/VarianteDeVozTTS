@@ -131,7 +131,7 @@ jobs:
             export PIPER_INIT=ponto/base.ckpt
             echo "Começando da voz Faber."
           fi
-          timeout -s INT -k 10m 270m python -m piper_train \
+          timeout -s INT -k 3m 265m python -m piper_train \
             --dataset-dir treino \
             --accelerator cpu \
             --devices 1 \
@@ -145,7 +145,9 @@ jobs:
             --quality medium
           CODIGO=$?
           echo "Código de saída: $CODIGO"
-          if [ "$CODIGO" -ne 0 ] && [ "$CODIGO" -ne 124 ] && [ "$CODIGO" -ne 130 ]; then
+          if ls treino/lightning_logs/*/checkpoints/*.ckpt >/dev/null 2>&1; then
+            echo "Há voltas completas salvas. Seguindo para salvar o progresso."
+          elif [ "$CODIGO" -ne 0 ] && [ "$CODIGO" -ne 124 ] && [ "$CODIGO" -ne 130 ] && [ "$CODIGO" -ne 137 ]; then
             echo "O treino parou com erro."
             exit 1
           fi
