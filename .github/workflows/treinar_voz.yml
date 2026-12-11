@@ -22,8 +22,11 @@ on:
       total:
         description: "Quantas rodadas ao todo"
         default: "8"
+      tentativa:
+        description: "Tentativa desta rodada (o próprio treino repete sozinho se der erro)"
+        default: "1"
 
-run-name: "Treinar a voz ${{ github.event.inputs.voz }}, rodada ${{ github.event.inputs.rodada }} de ${{ github.event.inputs.total }}"
+run-name: "Treinar a voz ${{ github.event.inputs.voz }}, rodada ${{ github.event.inputs.rodada }} de ${{ github.event.inputs.total }}${{ github.event.inputs.tentativa != '1' && format(', tentativa {0}', github.event.inputs.tentativa) || '' }}"
 
 permissions:
   contents: write
@@ -40,6 +43,7 @@ env:
   TOTAL: ${{ github.event.inputs.total }}
   VOZ: ${{ github.event.inputs.voz }}
   PACOTE: ${{ github.event.inputs.pacote }}
+  TENTATIVA: ${{ github.event.inputs.tentativa || '1' }}
   OMP_NUM_THREADS: "4"
   MKL_NUM_THREADS: "4"
 
@@ -112,8 +116,35 @@ jobs:
           gh release download "treino-$VOZ" -p "$PACOTE" -O treino.zip
           unzip -q -o treino.zip
           rm treino.zip
-          echo "Linhas no metadata.csv: $(wc -l < metadata.csv)"
-          echo "Áudios: $(ls wavs | wc -l)"
+          if [ ! -f metadata.csv ] || [ ! -d wavs ]; then
+            touch "$GITHUB_WORKSPACE/sem_repetir"
+            echo "::error::O pacote $PACOTE não tem o metadata.csv e a pasta wavs. Salve o pacote de novo pelo Paulão Clone."
+            exit 1
+          fi
+          python - <<'PY_EOF'
+          import os, wave
+          linhas = [l for l in open("metadata.csv", encoding="utf-8") if l.strip()]
+          seg, faltando, ruins = 0.0, 0, 0
+          for l in linhas:
+              ident = l.split("|", 1)[0]
+              arq = os.path.join("wavs", ident + ".wav")
+              if not os.path.exists(arq):
+                  faltando += 1
+                  continue
+              try:
+                  with wave.open(arq) as w:
+                      seg += w.getnframes() / float(w.getframerate())
+              except Exception:
+                  ruins += 1
+          msg = (f"Pacote conferido: {len(linhas)} frases, {seg / 60:.0f} minutos de fala, "
+                 f"{faltando} sem áudio, {ruins} áudios com defeito.")
+          print(msg)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(msg + "\n")
+          if len(linhas) - faltando - ruins < 100 or seg < 300:
+              open(os.path.join(os.environ["GITHUB_WORKSPACE"], "sem_repetir"), "w").close()
+              raise SystemExit("Pacote pequeno demais para treinar: precisa de pelo menos 100 frases e 5 minutos de fala.")
+          PY_EOF
           cat info.txt 2>/dev/null || true
 
       - name: Escrever o texto dos pedaços de áudio importado (transcrição)
@@ -148,8 +179,14 @@ jobs:
                       continue
                   segs, _ = modelo.transcribe(arq, language="pt", beam_size=5, vad_filter=False,
                                               condition_on_previous_text=False)
+                  segs = list(segs)
+                  duvidoso = any(s.avg_logprob < -1.0 or s.no_speech_prob > 0.6 or s.compression_ratio > 2.4
+                                 for s in segs)
                   texto = " ".join(s.text.strip() for s in segs).strip().replace("|", ",")
                   feitos += 1
+                  if duvidoso:
+                      jogados += 1
+                      continue
               if len(texto) < 3:
                   jogados += 1
                   continue
@@ -157,7 +194,13 @@ jobs:
               if (i + 1) % 50 == 0:
                   print(f"{i + 1} de {len(linhas)} conferidos, {time.time() - inicio:.0f} s", flush=True)
           open("metadata.csv", "w", encoding="utf-8").write("\n".join(saida) + "\n")
-          print(f"Transcritos: {feitos}. Jogados fora sem texto: {jogados}. Frases para o treino: {len(saida)}")
+          msg = f"Transcritos: {feitos}. Jogados fora (sem texto ou transcrição duvidosa): {jogados}. Frases para o treino: {len(saida)}"
+          print(msg)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(msg + "\n")
+          if len(saida) < 100:
+              open(os.path.join(os.environ["GITHUB_WORKSPACE"], "sem_repetir"), "w").close()
+              raise SystemExit("Sobraram poucas frases com texto confiável. Use um áudio mais limpo ou mais longo.")
           PY_EOF
           python transcrever.py
           cp metadata.csv metadata_transcrito.csv
@@ -329,7 +372,7 @@ jobs:
       - name: Começar a próxima rodada ou compilar o motor
         run: |
           if [ "$RODADA" -lt "$TOTAL" ]; then
-            gh workflow run treinar_voz.yml -f voz="$VOZ" -f pacote="$PACOTE" -f rodada=$((RODADA + 1)) -f total=$TOTAL
+            gh workflow run treinar_voz.yml -f voz="$VOZ" -f pacote="$PACOTE" -f rodada=$((RODADA + 1)) -f total=$TOTAL -f tentativa=1
             echo "Próxima rodada: $((RODADA + 1))"
           else
             echo "Treino completo: $TOTAL rodadas."
@@ -338,4 +381,16 @@ jobs:
             else
               echo "::warning::Não achei o compilar_variante_auto.yml. Compile o motor à mão."
             fi
+          fi
+
+      - name: Repetir esta rodada sozinho, se deu erro
+        if: failure()
+        run: |
+          if [ -f "$GITHUB_WORKSPACE/sem_repetir" ]; then
+            echo "::error::O problema está no pacote, então repetir não adianta. Copie o erro pelo Paulão Clone, em Meus treinos."
+          elif [ "$TENTATIVA" -lt 3 ]; then
+            gh workflow run treinar_voz.yml -f voz="$VOZ" -f pacote="$PACOTE" -f rodada=$RODADA -f total=$TOTAL -f tentativa=$((TENTATIVA + 1))
+            echo "::warning::A rodada $RODADA deu erro. Ela começa de novo sozinha, tentativa $((TENTATIVA + 1)) de 3. O progresso salvo não se perde."
+          else
+            echo "::error::A rodada $RODADA deu erro 3 vezes. Copie o erro pelo Paulão Clone, em Meus treinos."
           fi
