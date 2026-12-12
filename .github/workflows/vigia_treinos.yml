@@ -60,8 +60,17 @@ jobs:
               por_voz.setdefault(m.group(1), []).append((e, m))
 
           lancamentos = json.loads(gh("release", "list", "-L", "100", "--json", "tagName") or "[]")
-          vozes = sorted({r["tagName"][len("treino-"):-len("-progresso")] for r in lancamentos
-                          if r["tagName"].startswith("treino-") and r["tagName"].endswith("-progresso")})
+          vozes = set()
+          for r in lancamentos:
+              t = r["tagName"]
+              if not t.startswith("treino-"):
+                  continue
+              t = t[len("treino-"):]
+              if t.endswith("-progresso"):
+                  t = t[:-len("-progresso")]
+              if t:
+                  vozes.add(t)
+          vozes = sorted(vozes)
           print("Treinos encontrados:", ", ".join(vozes) or "nenhum")
 
           for voz in vozes:
