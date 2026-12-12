@@ -1,0 +1,216 @@
+name: Compilar Variante de Voz TTS automaticamente
+
+# Começa sozinho quando um treino de voz termina (ou à mão, em Run workflow).
+# Usa o código da versão mais nova do motor que está nos arquivos compilar_variante_v*.yml,
+# coloca todas as vozes treinadas e publica uma versão nova, um número acima da última.
+# O aplicativo encontra essa versão pelo botão Atualização do aplicativo.
+
+on:
+  workflow_dispatch:
+    inputs:
+      motivo:
+        description: "Por que compilar (aparece nas novidades)"
+        default: "Vozes atualizadas com o treino mais recente"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: compilar-variante
+  cancel-in-progress: false
+
+jobs:
+  compilar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      LC_ALL: C.UTF-8
+    steps:
+      - name: Instalar o Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Instalar o Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Baixar os arquivos do repositório
+        uses: actions/checkout@v4
+
+      - name: Montar o projeto com o código da versão mais nova do motor
+        env:
+          MOTIVO: ${{ github.event.inputs.motivo }}
+        run: |
+          set -e
+          python3 - <<'PY_EOF'
+          import glob, re, base64, io, tarfile
+          def num(n):
+              m = re.search(r"compilar_variante_v(\d+)_(\d+)\.yml$", n)
+              return (int(m.group(1)), int(m.group(2))) if m else (-1, -1)
+          arqs = sorted(glob.glob(".github/workflows/compilar_variante_v*.yml"), key=num)
+          if not arqs:
+              raise SystemExit("Não achei nenhum compilar_variante_v*.yml no repositório")
+          y = open(arqs[-1], encoding="utf-8").read()
+          print("Código do motor tirado de:", arqs[-1])
+          a = y.index("<<'FIM_PROJETO'\n") + len("<<'FIM_PROJETO'\n")
+          z = y.index("FIM_PROJETO", a)
+          b64 = "".join(l.strip() for l in y[a:z].splitlines())
+          tarfile.open(fileobj=io.BytesIO(base64.b64decode(b64)), mode="r:gz").extractall(".")
+          PY_EOF
+          ULTIMA=$(gh release list --repo "$REPO" --limit 100 --json tagName -q '.[].tagName' | grep -E '^app-v[0-9]+\.[0-9]+$' | sed 's/^app-v//' | sort -t. -k1,1n -k2,2n | tail -1)
+          [ -z "$ULTIMA" ] && ULTIMA=1.0
+          MAIOR=${ULTIMA%%.*}
+          MENOR=${ULTIMA##*.}
+          VER="$MAIOR.$((MENOR + 1))"
+          CODIGO=$((MAIOR * 1000 + MENOR + 1))
+          echo "Última versão publicada: $ULTIMA. Nova versão: $VER (código $CODIGO)."
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          sed -i -E "s/versionCode = [0-9]+/versionCode = $CODIGO/; s/versionName = \"[^\"]*\"/versionName = \"$VER\"/" app/build.gradle.kts
+          grep -n "versionCode\|versionName" app/build.gradle.kts
+          N=app/src/main/assets/novidades.txt
+          { echo "Versão $VER"; echo "- $MOTIVO."; echo "- Todas as vozes treinadas, com o treino mais recente, estão dentro do aplicativo."; echo; cat "$N"; } > novidades.tmp
+          mv novidades.tmp "$N"
+          head -5 "$N"
+
+      - name: Colocar a chave de assinatura do Faber
+        run: |
+          echo 'MIIKUgIBAzCCCfwGCSqGSIb3DQEHAaCCCe0EggnpMIIJ5TCCBawGCSqGSIb3DQEHAaCCBZ0EggWZMIIFlTCCBZEGCyqGSIb3DQEMCgECoIIFQDCCBTwwZgYJKoZIhvcNAQUNMFkwOAYJKoZIhvcNAQUMMCsEFOFIENtDzu6P0hEldR3XMjk2golTAgInEAIBIDAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQ6lqmzL1yrwOlw+EB6hHbFgSCBNDrPfcl9ic+AXP7twQzcNJgae7CSyP9zcmKGqUXkmbukKGi8aKUiZtU7DldpePYmOX7F/YbmXBkqYiarxKXHONKnNMWNWJngBc4cWuU+30VkTx5RzMapQwEpVmtNrslnMlskvU3NfaKbQfNJeplcL6S8hjnT6mXMjaR7Rmgu8+VlmWWGyyZOrDEyvCYL9yUlfMqhLWrZ/sRFAs6/R7YIbe7sutAtTkm2W/L2KA1um9MVf3uDR2aIHGHs/B+iifnhlnAuh6iBKROmrcpHeazCEc9o+Lf83zgqbCRvRTgyZIhitk+b9EJd9Vjd41NBilWkBLkR64IW9QhZsyk8b/SRHGxKlm1ZU6KUpwHD5KPHCHxAkS7IvHs6I597mc/r/AoUx3Ru9GJzMF1NFt9pgQ8vEDFWFxL9LMvd82Rj36RcuypoF8ugYgUmk2R1HDjmgXNei/VzHGm9Y89xambDhdiU2ugPzOp6U0iKJI8Qo7ZHlDDgx3jaSArbtYJAPJoZWk90gWilsu5fMPdlhCzCuU1UrfFbUARXHPt02OLoBEEc9qbXHrX5BgZKW+Dmn/T179E2Wddd9jy5vh1nxJSl/zKpNKXn41L3/I0f2lr+OfUnA1/VgYJ4tM7QCrytRw6JNki+CwezE3qF4MvDdds1RSntq10WH5hM7ZIZHm6xT/lji18y/hAyeP1le4N+cUzAguXdSWMZa03gG/4dLXX7hMfGGhJfvfqqDCltLtdDfpwrkOKG6yb6P3DMT7jhuLeqgfxx37bxoi1DXjdz31xAveCGdK79B5cUTafDjK46Uwh/bW3kjXPMmeNGPStpyelaLOk8jh1wNcIfO0fbDi54lcT/4EeJy9C4UelpnSXw072H0hf/whNvsfqkv2Wl1Oe7d2N6MWd3sA2DgY5GES24u4Tmoe7vzRTix9V2FRLLz/Nv10+8DUcPO32Xoj57G9m3z7y0U39JJHBZ0UQ9h7pgJw10bBjUajuZ0S01be4X9hJEADbEghPH4cFggAGdQDK0Hp+dVjBS2jfHim2gCDurdpdau3gbM3WS4PaS3P3BN7CS0Ktk+TeoRScTkY5TaMd3E0dHubL398vykRF9pdEH7O60pnurYSCab1HvYvTvJlNK+NQxfscS81At/OJjOxa2zKD3utBF3973q6nSDcEKZy8NtlJuGN+rLEl3lECaoDhZqgyeNa8X3zbMkFmqvmWoqwz7SIxD39zEmxSWk/62cXzuKDPtwvrWmDReyujZPks82i4x/HLKkZGfxYHfASCCd9osqR+Bo/zI7qdjkpGAY3oeyCzk3Vk4KuKoATl7L93EM6i1w6oEhtoaecYmecMxK0ZWmYinvDDNLykwQdfdHMKvwZBnI5rORIdTwM/qhT1/hPXw3IpjovqR+O4YzRZG8z4YMqeFxbxNG1VNzmZhU1crK7fPoYei3j1Ac6FGEZEVvyeSvsDcUF1z40nFYP7LEQ7bwgKjISUlfEMFahaR7LgJwBgn4OjENxy/lBRjYFAWV5wf19YI+zVsGg+dh7wi4X39VrGkPzz3xyjOxYr/UU7DNKNrc6HPbCUIOCZ9ZwF12MoBhPJYDCi2i8tj0WSlRa6DL2xiKdkZ9w2g06fE6JqMCafF+HzSvFUOSGjWSKc00LAQDE+MBkGCSqGSIb3DQEJFDEMHgoAZgBhAGIAZQByMCEGCSqGSIb3DQEJFTEUBBJUaW1lIDE3OTA4NzkxNDEyOTgwggQxBgkqhkiG9w0BBwagggQiMIIEHgIBADCCBBcGCSqGSIb3DQEHATBmBgkqhkiG9w0BBQ0wWTA4BgkqhkiG9w0BBQwwKwQUHj+3pPCTPkp4Mpu6iWYv6ddXd+0CAicQAgEgMAwGCCqGSIb3DQIJBQAwHQYJYIZIAWUDBAEqBBDGa1wjp3EpHqGYwi+bd2ccgIIDoK/aEUYzJBjyX6u9To1g3DIdcYjawqaL9/JITw8gCh/dgusv1QKWfmePakq3jsG7h8ljG5RqMh0nH2Y/2tvjG8c5APKrg8j2QH3EHawyjVxjK8IA91TpP8aGAQtTVt/AlraexUxtyftqHiBIYukbecorl+KXWWZsr1aanpQvZ24Pxs31testuZQAwyTY4DCT3nVcoqxSVr38bZiLB6ABq5xaFvlhz8yc/fbbiDKgT/CFhXSolJDhfOC0St3UBhLtDBF34Ur2hBqfzI+iiRfj6pG5yfVaW/84dLUCX4P3ebnL+Aqem/qov7sEYEqyniqGOIKYgQiGTuPeVXZIypLwFinfXwA0DBsCN887CwpseTABriouUN7QRk0Zto5c/Gzj6ygPcnl0lT6iVBHSTDkK6iFoF0rR7CvceFI2F7zY0hHhuhCBca8m8CVZwtzA8mZhKtrxhYpUddHGEdcSj7MTV9cPyfMrxf1+8HVK0LrnyAK/f6+4PFvJdhX0zx8LkHvT7gPiUI1wF8Cnid7D/DOn+nZ2WzpNcKKMeoI5gfD/ZLasY9HCXXTVSlZYNeO78kpIFrrWXNXl8CI3zl72DBWFDbdy3OlKjesVtGHhZnEJTrnERzpaJuGZeya9gr6oPAaiWI5pISWhujtOlGi2URHYT72SsH6myYkz+AanFwuvd23nGlEDzvKFuzIiH2wtfzsf4R2FY7gTNuaVS+DnNYx8whLrqOrDNGva0anpAXkJBEluh1IDCWQMxQuX6E7eqZxOEMHr2wSqYAXMvQ5oIgzg9Iq2tEO3SrNMDEyJPTcD57Kt6LNghsoeq2WpqYlIIt/VF62g6Ku997tLTvEh53Y1M8rVTXfvlDqNQdr8SHOmKlxhs8wCwFqAf0giMl/URrpHtd00ycTmNdoBeygoaownaz1osiiLgdXFJISlYU4I1SMJZe5vKSPgDlGne9ryYU2IXpkx9AVs/Gv5bt95STT4pWHth03xS6mGs6k7ehg9ggU42NF6N+dZHkkRGmvgwvRIIxnsUHQB4RkAp91EOFRPSUNchwVG7YBRLyoonwcpJBPD0CHUgQ1wO32MD6MPt6zfmraPaTG0fSazCcYBf+Mu/TRCPeQWOAERe2x1fUOCNbHuTqwZQyvrQS5ftoaamhaNSYzoZSjxVxyXFAwuLPUgMgtsw5C6T3HEIl3T2X2l2Qz155og6hexJZ7jm9ymlJ0fpg2aX6to76kY40ywOjb/CUcwTTAxMA0GCWCGSAFlAwQCAQUABCCkMqtWctb9GYgJyb1U1IxpZ4Vw8iw/4Qb70AKM/S9N+AQUNHV7M8oegcouQjwzHUvbkReaK8wCAicQ' | base64 -d > app/faber.keystore
+          keytool -list -keystore app/faber.keystore -storepass faberfaber > /dev/null
+          echo "Chave do Faber pronta."
+
+      - name: Baixar o motor sherpa-onnx e os dados de pronúncia
+        run: |
+          set -e
+          # Versão fixa: a 2.0 do sherpa-onnx tirou o espeak-ng, que as vozes Piper precisam.
+          TAG=v1.13.8
+          echo "Versão do sherpa-onnx: $TAG"
+          curl -fsSL -o android.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/$TAG/sherpa-onnx-$TAG-android.tar.bz2"
+          mkdir -p tmp_android
+          tar xf android.tar.bz2 -C tmp_android
+          JNI=$(find tmp_android -type d -name jniLibs | head -n 1)
+          mkdir -p app/src/main/jniLibs
+          cp -r "$JNI"/* app/src/main/jniLibs/
+          ls -R app/src/main/jniLibs
+          git clone --depth 1 --branch "$TAG" https://github.com/k2-fsa/sherpa-onnx.git sherpa-src
+          mkdir -p app/src/main/java/com/k2fsa/sherpa/onnx
+          find sherpa-src -path '*/kotlin-api/*.kt' -exec cp {} app/src/main/java/com/k2fsa/sherpa/onnx/ \;
+          ls app/src/main/java/com/k2fsa/sherpa/onnx/
+          curl -fsSL -o faber.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-pt_BR-faber-medium.tar.bz2"
+          tar xf faber.tar.bz2
+          cp -r vits-piper-pt_BR-faber-medium/espeak-ng-data app/src/main/assets/espeak-ng-data
+          du -sh app/src/main/assets/espeak-ng-data
+
+      - name: Instalar o Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Instalar o testador de vozes
+        run: python3 -m pip install --quiet "sherpa-onnx==1.13.8" onnx
+
+      - name: Colocar as vozes treinadas dentro do aplicativo
+        run: |
+          set -e
+          cat > testar_voz.py <<'FIM_TESTE'
+          import sys, subprocess
+          def testar(m, t, d):
+              cod = f"""
+          import sherpa_onnx
+          v = sherpa_onnx.OfflineTtsVitsModelConfig(model={m!r}, tokens={t!r}, data_dir={d!r})
+          c = sherpa_onnx.OfflineTtsConfig(model=sherpa_onnx.OfflineTtsModelConfig(vits=v, num_threads=2))
+          tts = sherpa_onnx.OfflineTts(c)
+          a = tts.generate("Olá, este é um teste da voz.", sid=0, speed=1.0)
+          n = len(a.samples)
+          print("amostras:", n, "taxa:", a.sample_rate)
+          assert n > 2000
+          """
+              r = subprocess.run([sys.executable, "-c", cod], capture_output=True, text=True)
+              print(r.stdout[-800:], r.stderr[-800:])
+              return r.returncode == 0
+          def copiar_meta(origem, destino):
+              import onnx
+              o = onnx.load(origem)
+              d = onnx.load(destino)
+              meta = {p.key: p.value for p in o.metadata_props}
+              for p in d.metadata_props:
+                  meta.setdefault(p.key, p.value)
+              del d.metadata_props[:]
+              for k, v in meta.items():
+                  e = d.metadata_props.add()
+                  e.key = k
+                  e.value = v
+              onnx.save(d, destino)
+          m, t, d, faber = sys.argv[1:5]
+          if testar(m, t, d):
+              print("A voz funciona no motor.")
+              sys.exit(0)
+          print("A voz não funcionou de primeira. Copiando as informações do modelo Faber e testando de novo.")
+          copiar_meta(faber, m)
+          if testar(m, t, d):
+              print("Agora a voz funciona no motor.")
+              sys.exit(0)
+          print("A voz continua sem funcionar no motor.")
+          sys.exit(1)
+          FIM_TESTE
+          FABER_ONNX=$(ls vits-piper-pt_BR-faber-medium/*.onnx | head -1)
+          TOTAL=0
+          for TAG in $(gh release list --repo "$REPO" --limit 100 --json tagName -q '.[].tagName' | grep '^voz-' || true); do
+            ID="${TAG#voz-}"
+            echo "== Voz $ID (versão $TAG) =="
+            rm -rf baixa && mkdir baixa
+            gh release download "$TAG" --repo "$REPO" --dir baixa --pattern '*.onnx' --pattern 'tokens.txt'
+            MODELO=$(ls baixa/*.onnx 2>/dev/null | head -1 || true)
+            if [ -z "$MODELO" ] || [ ! -f baixa/tokens.txt ]; then
+              echo "A voz $ID não tem modelo ou tokens.txt. Pulando."
+              continue
+            fi
+            if python3 testar_voz.py "$MODELO" baixa/tokens.txt vits-piper-pt_BR-faber-medium/espeak-ng-data "$FABER_ONNX"; then
+              D=app/src/main/assets/vozes/$ID
+              mkdir -p "$D"
+              cp "$MODELO" "$D/model.onnx"
+              cp baixa/tokens.txt "$D/tokens.txt"
+              python3 -c "import sys; print(sys.argv[1][:1].upper() + sys.argv[1][1:])" "$ID" > "$D/nome.txt"
+              TOTAL=$((TOTAL+1))
+              ls -la "$D"
+            else
+              echo "::warning::A voz $ID não funcionou no motor e ficou de fora."
+            fi
+          done
+          echo "Vozes dentro do aplicativo: $TOTAL"
+          if [ "$TOTAL" -eq 0 ]; then
+            echo "::error::Nenhuma voz treinada funcionou. O aplicativo não foi montado."
+            exit 1
+          fi
+
+      - name: Preencher onde o aplicativo procura atualização e treino
+        run: |
+          F=app/src/main/java/com/laionil/variantedevoz/Atualiza.java
+          sed -i "s|@@REPO@@|$REPO|" "$F"
+          grep -n 'REPO =' "$F"
+
+      - name: Compilar o aplicativo
+        run: |
+          set -o pipefail
+          gradle assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log
+
+      - name: Resumo do erro de compilação
+        if: failure()
+        run: |
+          if [ -f build.log ]; then
+            echo "::error title=Resumo do erro::$(grep -E '^e: |error:|FAILED|What went wrong' -A3 build.log | head -n 40 | sed ':a;N;$!ba;s/\n/%0A/g')"
+          fi
+
+      - name: Publicar o aplicativo na versão nova
+        run: |
+          APK="VarianteDeVozTTS-v$VER.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$APK"
+          ls -la "$APK"
+          awk 'NR>1 && /^Versão /{exit} {print}' app/src/main/assets/novidades.txt > notas.txt
+          gh release delete "app-v$VER" --yes --cleanup-tag --repo "$REPO" || true
+          gh release create "app-v$VER" "$APK" --repo "$REPO" --title "Variante de Voz TTS v$VER" --notes-file notas.txt --latest=false
+          echo "BAIXAR O APP: https://github.com/$REPO/releases/download/app-v$VER/$APK" >> "$GITHUB_STEP_SUMMARY"
