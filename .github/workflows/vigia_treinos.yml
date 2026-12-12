@@ -1,0 +1,118 @@
+name: Vigia dos treinos
+
+# Roda sozinho a cada 30 minutos. Se uma rodada de treino morreu sem conseguir se repetir
+# (por exemplo, quando a máquina do GitHub cai), o vigia começa a rodada de novo,
+# do último progresso salvo. Também retoma a corrente se a próxima rodada não começou.
+
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: vigia-treinos
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  vigiar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Conferir cada treino
+        run: |
+          python3 - <<'FIM'
+          import json, re, subprocess, os, datetime
+
+          MAX_TENTATIVAS = 6
+
+          def gh(*args, ok=False):
+              r = subprocess.run(["gh", *args], capture_output=True, text=True)
+              if r.returncode != 0 and not ok:
+                  print("Erro:", " ".join(args), r.stderr.strip())
+              return r.stdout if r.returncode == 0 else None
+
+          def disparar(voz, pacote, rodada, total, tentativa, motivo):
+              print(f"-> {voz}: {motivo}. Começando a rodada {rodada} de {total}, tentativa {tentativa}.")
+              gh("workflow", "run", "treinar_voz.yml", "-f", f"voz={voz}", "-f", f"pacote={pacote}",
+                 "-f", f"rodada={rodada}", "-f", f"total={total}", "-f", f"tentativa={tentativa}")
+
+          def quando(t):
+              return datetime.datetime.fromisoformat(t.replace("Z", "+00:00"))
+
+          agora = datetime.datetime.now(datetime.timezone.utc)
+          execs = json.loads(gh("run", "list", "--workflow", "treinar_voz.yml", "-L", "60",
+                                "--json", "displayTitle,status,conclusion,createdAt,updatedAt") or "[]")
+          titulo = re.compile(r"Treinar a voz (\S+), rodada (\d+) de (\d+)(?:, tentativa (\d+))?")
+
+          por_voz = {}
+          for e in execs:
+              m = titulo.match(e.get("displayTitle", ""))
+              if not m:
+                  continue
+              por_voz.setdefault(m.group(1), []).append((e, m))
+
+          lancamentos = json.loads(gh("release", "list", "-L", "100", "--json", "tagName") or "[]")
+          vozes = sorted({r["tagName"][len("treino-"):-len("-progresso")] for r in lancamentos
+                          if r["tagName"].startswith("treino-") and r["tagName"].endswith("-progresso")})
+          print("Treinos encontrados:", ", ".join(vozes) or "nenhum")
+
+          for voz in vozes:
+              lista = por_voz.get(voz, [])
+              if any(e["status"] in ("queued", "in_progress", "waiting", "requested", "pending") for e, _ in lista):
+                  print(f"{voz}: rodada em andamento. Tudo certo.")
+                  continue
+              if lista:
+                  ultima = max(quando(e["updatedAt"]) for e, _ in lista)
+                  if (agora - ultima).total_seconds() < 15 * 60:
+                      print(f"{voz}: a última rodada acabou agora há pouco. Espero a próxima conferência.")
+                      continue
+
+              estado = None
+              os.makedirs("est", exist_ok=True)
+              if os.path.exists("est/estado.txt"):
+                  os.remove("est/estado.txt")
+              if gh("release", "download", f"treino-{voz}-progresso", "-p", "estado.txt", "-D", "est", "--clobber", ok=True) is not None \
+                      and os.path.exists("est/estado.txt"):
+                  p = open("est/estado.txt", encoding="utf-8").read().split()
+                  if len(p) >= 6:
+                      estado = {"pacote": p[1], "rodada": int(p[2]), "total": int(p[3]), "tentativa": int(p[4]), "sit": p[5]}
+
+              if estado is None:
+                  # Treino começado antes do vigia existir: usa a última execução e o último pacote enviado.
+                  if not lista:
+                      print(f"{voz}: sem anotação e sem execuções. Nada a fazer.")
+                      continue
+                  e, m = max(lista, key=lambda x: quando(x[0]["createdAt"]))
+                  if e["conclusion"] == "success":
+                      print(f"{voz}: a última rodada deu certo e não há anotação. Nada a fazer.")
+                      continue
+                  assets = json.loads(gh("release", "view", f"treino-{voz}", "--json", "assets") or '{"assets":[]}')["assets"]
+                  zips = sorted([a for a in assets if a["name"].endswith(".zip")], key=lambda a: a.get("createdAt", ""))
+                  if not zips:
+                      print(f"{voz}: não achei o pacote de treino. Nada a fazer.")
+                      continue
+                  estado = {"pacote": zips[-1]["name"], "rodada": int(m.group(2)), "total": int(m.group(3)),
+                            "tentativa": int(m.group(4) or 1), "sit": "rodando"}
+
+              sit = estado["sit"]
+              if sit in ("concluido", "pacote_ruim", "desistiu"):
+                  print(f"{voz}: {sit}. Nada a fazer.")
+                  continue
+              if sit == "feita":
+                  if estado["rodada"] < estado["total"]:
+                      disparar(voz, estado["pacote"], estado["rodada"] + 1, estado["total"], 1, "a próxima rodada não começou")
+                  continue
+              # sit == rodando, mas nenhuma execução está viva: a rodada morreu.
+              if estado["tentativa"] < MAX_TENTATIVAS:
+                  disparar(voz, estado["pacote"], estado["rodada"], estado["total"], estado["tentativa"] + 1, "a rodada parou no meio")
+              else:
+                  print(f"::error::{voz}: a rodada {estado['rodada']} falhou {MAX_TENTATIVAS} vezes. Copie o erro pelo Paulão Clone, em Meus treinos.")
+          FIM

@@ -52,10 +52,25 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
-      - name: Liberar espaço no disco
+      - name: Liberar espaço no disco e aumentar a memória
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           df -h /
+          # Memória extra (swap), para o treino não derrubar a máquina quando falta memória.
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile || true
+          if sudo fallocate -l 12G /mnt/swapfile 2>/dev/null || sudo fallocate -l 12G /swapfile_treino; then
+            ARQ=/mnt/swapfile; [ -f /mnt/swapfile ] || ARQ=/swapfile_treino
+            sudo chmod 600 $ARQ && sudo mkswap $ARQ && sudo swapon $ARQ || true
+          fi
+          free -h
+
+      - name: Anotar que esta rodada começou (o vigia usa isto)
+        run: |
+          gh release view "treino-$VOZ-progresso" >/dev/null 2>&1 || \
+            gh release create "treino-$VOZ-progresso" --title "Progresso do treino $VOZ" --notes "Arquivos usados entre as rodadas. Não apague." --prerelease
+          echo "$VOZ $PACOTE $RODADA $TOTAL $TENTATIVA rodando" > estado.txt
+          gh release upload "treino-$VOZ-progresso" estado.txt --clobber || true
 
       - name: Instalar Python 3.10
         uses: actions/setup-python@v6
@@ -247,11 +262,32 @@ jobs:
             export PIPER_INIT=ponto/base.ckpt
             echo "Começando da voz Faber."
           fi
+          # Salva o progresso no meio da rodada, a cada 25 minutos.
+          # Se a máquina do GitHub cair, a próxima tentativa perde no máximo uns 25 minutos.
+          (
+            while true; do
+              sleep 1500
+              ULT=$(find treino/lightning_logs -name "*.ckpt" -mmin +2 2>/dev/null | xargs -r ls -t 2>/dev/null | head -1)
+              if [ -n "$ULT" ] && [ "$ULT" != "$(cat /tmp/ultimo_salvo 2>/dev/null)" ]; then
+                mkdir -p /tmp/meio && cp "$ULT" /tmp/meio/progresso.ckpt
+                if gh release upload "treino-$VOZ-progresso" /tmp/meio/progresso.ckpt --clobber; then
+                  echo "$ULT" > /tmp/ultimo_salvo
+                  echo "Progresso salvo no meio da rodada: $ULT"
+                fi
+              fi
+            done
+          ) &
+          SALVADOR=$!
+          # Pula frases compridas demais, que gastam muita memória (se esta versão do Piper aceitar).
+          LIMITE=""
+          python -m piper_train --help 2>/dev/null | grep -q -- "--max-phoneme-ids" && LIMITE="--max-phoneme-ids 400"
+          echo "Limite de frase: ${LIMITE:-nenhum}"
           timeout -s INT -k 3m 265m python -m piper_train \
             --dataset-dir treino \
             --accelerator cpu \
             --devices 1 \
             --batch-size 16 \
+            $LIMITE \
             --validation-split 0 \
             --num-test-examples 0 \
             --max_epochs 100000 \
@@ -260,6 +296,7 @@ jobs:
             --precision 32 \
             --quality medium
           CODIGO=$?
+          kill $SALVADOR 2>/dev/null || true
           echo "Código de saída: $CODIGO"
           if ls treino/lightning_logs/*/checkpoints/*.ckpt >/dev/null 2>&1; then
             echo "Há voltas completas salvas. Seguindo para salvar o progresso."
@@ -371,6 +408,9 @@ jobs:
 
       - name: Começar a próxima rodada ou compilar o motor
         run: |
+          if [ "$RODADA" -lt "$TOTAL" ]; then SIT=feita; else SIT=concluido; fi
+          echo "$VOZ $PACOTE $RODADA $TOTAL $TENTATIVA $SIT" > estado.txt
+          gh release upload "treino-$VOZ-progresso" estado.txt --clobber || true
           if [ "$RODADA" -lt "$TOTAL" ]; then
             gh workflow run treinar_voz.yml -f voz="$VOZ" -f pacote="$PACOTE" -f rodada=$((RODADA + 1)) -f total=$TOTAL -f tentativa=1
             echo "Próxima rodada: $((RODADA + 1))"
@@ -387,6 +427,8 @@ jobs:
         if: failure()
         run: |
           if [ -f "$GITHUB_WORKSPACE/sem_repetir" ]; then
+            echo "$VOZ $PACOTE $RODADA $TOTAL $TENTATIVA pacote_ruim" > estado.txt
+            gh release upload "treino-$VOZ-progresso" estado.txt --clobber || true
             echo "::error::O problema está no pacote, então repetir não adianta. Copie o erro pelo Paulão Clone, em Meus treinos."
           elif [ "$TENTATIVA" -lt 3 ]; then
             gh workflow run treinar_voz.yml -f voz="$VOZ" -f pacote="$PACOTE" -f rodada=$RODADA -f total=$TOTAL -f tentativa=$((TENTATIVA + 1))
