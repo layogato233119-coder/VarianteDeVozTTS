@@ -6,6 +6,10 @@ name: Treinar voz
 # Cada rodada treina por cerca de 4 horas e meia, salva o progresso e começa a próxima.
 # A cada rodada sai um áudio de teste e o modelo na versão "voz-<nome da voz>".
 # Quando a última rodada termina, a compilação do motor Variante começa sozinha.
+# Proteção do progresso: cada arquivo de progresso é conferido antes de ser enviado e depois de
+# baixado. Ficam três cópias: progresso.ckpt (fim da última rodada), progresso_anterior.ckpt
+# (a rodada antes dela) e progresso_meio.ckpt (meio da rodada). A rodada começa pela mais nova
+# que estiver inteira, então um envio cortado nunca mais estraga o treino.
 
 on:
   workflow_dispatch:
@@ -239,8 +243,55 @@ jobs:
         run: |
           set -e
           mkdir -p ponto
-          if gh release download "treino-$VOZ-progresso" -p "progresso.ckpt" -D ponto 2>/dev/null; then
+          cat > "$GITHUB_WORKSPACE/conferir_ckpt.py" <<'PY_EOF'
+          import sys, zipfile
+          # Um arquivo de progresso do treino é um zip. Se o envio foi cortado, falta o fim
+          # do zip (o "central directory") e ele não abre. Aqui isso é conferido sem carregar o modelo.
+          arq = sys.argv[1]
+          try:
+              with zipfile.ZipFile(arq) as z:
+                  nomes = z.namelist()
+                  if not any(n.endswith("data.pkl") for n in nomes):
+                      raise ValueError("sem data.pkl")
+              print("inteiro")
+          except Exception as e:
+              print("estragado:", e)
+              sys.exit(1)
+          PY_EOF
+          gh release view "treino-$VOZ-progresso" --json assets \
+            -q '.assets[] | select(.name | endswith(".ckpt")) | "\(.updatedAt) \(.name) \(.size)"' 2>/dev/null \
+            | sort -r > candidatos.txt || true
+          echo "Arquivos de progresso no GitHub (mais novo primeiro):"
+          cat candidatos.txt || true
+          ACHOU=""
+          while read -r QUANDO NOME TAM; do
+            [ -z "$NOME" ] && continue
+            rm -f "ponto/$NOME"
+            if ! gh release download "treino-$VOZ-progresso" -p "$NOME" -D ponto; then
+              echo "Não consegui baixar $NOME."
+              continue
+            fi
+            REAL=$(stat -c %s "ponto/$NOME")
+            if [ "$REAL" != "$TAM" ]; then
+              echo "$NOME veio com $REAL bytes, mas o GitHub diz $TAM. Pulando."
+              rm -f "ponto/$NOME"
+              continue
+            fi
+            if python "$GITHUB_WORKSPACE/conferir_ckpt.py" "ponto/$NOME"; then
+              echo "Usando $NOME, salvo em $QUANDO."
+              [ "$NOME" != "progresso.ckpt" ] && mv "ponto/$NOME" ponto/progresso.ckpt
+              ACHOU=1
+              break
+            fi
+            echo "::warning::O arquivo $NOME está estragado (envio cortado). Tentando o próximo."
+            rm -f "ponto/$NOME"
+          done < candidatos.txt
+          if [ -n "$ACHOU" ]; then
             echo "Continuando do progresso salvo."
+          elif [ -s candidatos.txt ]; then
+            touch "$GITHUB_WORKSPACE/sem_repetir"
+            echo "::error::Todos os arquivos de progresso da voz $VOZ estão estragados. Repetir não adianta. A voz da última rodada continua na versão voz-$VOZ e pode ser usada no motor."
+            exit 1
           else
             echo "Primeira rodada: começando da voz Faber."
             ARQ=$(curl -sL "https://huggingface.co/api/datasets/rhasspy/piper-checkpoints/tree/main/pt/pt_BR/faber/medium" \
@@ -262,15 +313,20 @@ jobs:
             export PIPER_INIT=ponto/base.ckpt
             echo "Começando da voz Faber."
           fi
-          # Salva o progresso no meio da rodada, a cada 25 minutos.
-          # Se a máquina do GitHub cair, a próxima tentativa perde no máximo uns 25 minutos.
+          # Salva o progresso no meio da rodada, a cada 25 minutos, com o nome progresso_meio.ckpt.
+          # Só envia arquivo conferido, e nunca mexe no progresso.ckpt. Antes de seguir para os
+          # próximos passos, o treino espera o envio em andamento terminar, para nada ser cortado.
+          rm -f /tmp/parar_salvador
           (
-            while true; do
-              sleep 1500
+            while [ ! -f /tmp/parar_salvador ]; do
+              N=0
+              while [ $N -lt 300 ] && [ ! -f /tmp/parar_salvador ]; do sleep 5; N=$((N + 1)); done
+              [ -f /tmp/parar_salvador ] && break
               ULT=$(find treino/lightning_logs -name "*.ckpt" -mmin +2 2>/dev/null | xargs -r ls -t 2>/dev/null | head -1)
               if [ -n "$ULT" ] && [ "$ULT" != "$(cat /tmp/ultimo_salvo 2>/dev/null)" ]; then
-                mkdir -p /tmp/meio && cp "$ULT" /tmp/meio/progresso.ckpt
-                if gh release upload "treino-$VOZ-progresso" /tmp/meio/progresso.ckpt --clobber; then
+                mkdir -p /tmp/meio && cp "$ULT" /tmp/meio/progresso_meio.ckpt
+                if python "$GITHUB_WORKSPACE/conferir_ckpt.py" /tmp/meio/progresso_meio.ckpt \
+                   && gh release upload "treino-$VOZ-progresso" /tmp/meio/progresso_meio.ckpt --clobber; then
                   echo "$ULT" > /tmp/ultimo_salvo
                   echo "Progresso salvo no meio da rodada: $ULT"
                 fi
@@ -296,7 +352,9 @@ jobs:
             --precision 32 \
             --quality medium
           CODIGO=$?
-          kill $SALVADOR 2>/dev/null || true
+          touch /tmp/parar_salvador
+          echo "Esperando o envio do meio da rodada terminar, se houver um."
+          wait $SALVADOR 2>/dev/null || true
           echo "Código de saída: $CODIGO"
           if ls treino/lightning_logs/*/checkpoints/*.ckpt >/dev/null 2>&1; then
             echo "Há voltas completas salvas. Seguindo para salvar o progresso."
@@ -322,9 +380,31 @@ jobs:
           fi
           echo "Novo progresso: $NOVO"
           cp "$NOVO" progresso.ckpt
+          python "$GITHUB_WORKSPACE/conferir_ckpt.py" progresso.ckpt
           gh release view "treino-$VOZ-progresso" >/dev/null 2>&1 || \
             gh release create "treino-$VOZ-progresso" --title "Progresso do treino $VOZ" --notes "Arquivos usados entre as rodadas. Não apague." --prerelease
-          gh release upload "treino-$VOZ-progresso" progresso.ckpt --clobber
+          enviar() {
+            ARQ="$1"
+            for T in 1 2 3; do
+              if gh release upload "treino-$VOZ-progresso" "$ARQ" --clobber; then
+                LA=$(gh release view "treino-$VOZ-progresso" --json assets -q ".assets[] | select(.name == \"$(basename "$ARQ")\") | .size")
+                if [ "$LA" = "$(stat -c %s "$ARQ")" ]; then
+                  echo "$(basename "$ARQ") enviado e conferido: $LA bytes."
+                  return 0
+                fi
+                echo "::warning::$(basename "$ARQ") chegou com tamanho errado ($LA). Enviando de novo."
+              fi
+              sleep 20
+            done
+            return 1
+          }
+          # Guarda o progresso de onde esta rodada começou como cópia de segurança.
+          if [ -f ponto/progresso.ckpt ]; then
+            cp ponto/progresso.ckpt progresso_anterior.ckpt
+            enviar progresso_anterior.ckpt || echo "::warning::Não consegui guardar a cópia anterior."
+            rm -f progresso_anterior.ckpt
+          fi
+          enviar progresso.ckpt
           echo "CKPT=progresso.ckpt" >> $GITHUB_ENV
           echo "EPOCA=$(basename "$NOVO")" >> $GITHUB_ENV
 
