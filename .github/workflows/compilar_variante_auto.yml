@@ -1,6 +1,6 @@
 name: Compilar Variante de Voz TTS automaticamente
 
-# Começa sozinho quando um treino de voz termina (ou à mão, em Run workflow).
+# Começa sozinho no fim de cada rodada de treino de voz (ou à mão, em Run workflow).
 # Usa o código da versão mais nova do motor que está nos arquivos compilar_variante_v*.yml,
 # coloca todas as vozes treinadas e publica uma versão nova, um número acima da última.
 # O aplicativo encontra essa versão pelo botão Atualização do aplicativo.
@@ -174,7 +174,7 @@ jobs:
               mkdir -p "$D"
               cp "$MODELO" "$D/model.onnx"
               cp baixa/tokens.txt "$D/tokens.txt"
-              python3 -c "import sys; print(sys.argv[1][:1].upper() + sys.argv[1][1:])" "$ID" > "$D/nome.txt"
+              python3 -c "import sys,re; n=re.sub(r'[-_ ]*tts$', '', sys.argv[1], flags=re.I); print(' '.join(p[:1].upper() + p[1:] for p in re.split(r'[-_]+', n) if p))" "$ID" > "$D/nome.txt"
               TOTAL=$((TOTAL+1))
               ls -la "$D"
             else
@@ -192,6 +192,50 @@ jobs:
           F=app/src/main/java/com/laionil/variantedevoz/Atualiza.java
           sed -i "s|@@REPO@@|$REPO|" "$F"
           grep -n 'REPO =' "$F"
+
+      - name: Compilar o codificador MP3 (LAME) para o conversor
+        run: |
+          RAIZ="$GITHUB_WORKSPACE"
+          mkdir -p "$RAIZ/lame_build"
+          cd "$RAIZ/lame_build"
+          ok=0
+          for url in "https://ftp.osuosl.org/pub/blfs/conglomeration/lame/lame-3.100.tar.gz" "https://downloads.sourceforge.net/project/lame/lame/3.100/lame-3.100.tar.gz" "https://deb.debian.org/debian/pool/main/l/lame/lame_3.100.orig.tar.gz" "https://sourceforge.net/projects/lame/files/lame/3.100/lame-3.100.tar.gz/download"; do
+            rm -f lame.tgz
+            if curl -fL --retry 3 --connect-timeout 30 -o lame.tgz "$url" && tar tzf lame.tgz > /dev/null 2>&1; then
+              ok=1
+              break
+            fi
+          done
+          if [ "$ok" != 1 ]; then
+            echo "::warning::Não consegui baixar o código do LAME. O conversor vai salvar em WAV."
+            exit 0
+          fi
+          tar xzf lame.tgz
+          cd "$(ls -d lame-3.100* | head -1)"
+          NDK="${ANDROID_NDK_LATEST_HOME:-}"
+          [ -d "$NDK" ] || NDK="$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)"
+          echo "NDK: $NDK"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          printf '%s\n' '#define STDC_HEADERS 1' '#define HAVE_STDINT_H 1' '#define HAVE_INTTYPES_H 1' '#define HAVE_LIMITS_H 1' \
+            '#define HAVE_STRING_H 1' '#define HAVE_STRINGS_H 1' '#define HAVE_STDLIB_H 1' '#define HAVE_UNISTD_H 1' \
+            '#define HAVE_ERRNO_H 1' '#define HAVE_FCNTL_H 1' '#define HAVE_MEMORY_H 1' '#define HAVE_SYS_TYPES_H 1' \
+            '#define HAVE_SYS_STAT_H 1' '#define HAVE_STRCHR 1' '#define HAVE_MEMCPY 1' '#define HAVE_ATEXIT 1' \
+            '#define PACKAGE "lame"' '#define VERSION "3.100"' '#define ieee754_float32_t float' \
+            '#define ieee754_float64_t double' '#define ieee754_float80_t long double' > config.h
+          SRCS="libmp3lame/bitstream.c libmp3lame/encoder.c libmp3lame/fft.c libmp3lame/gain_analysis.c libmp3lame/id3tag.c libmp3lame/lame.c libmp3lame/newmdct.c libmp3lame/presets.c libmp3lame/psymodel.c libmp3lame/quantize.c libmp3lame/quantize_pvt.c libmp3lame/reservoir.c libmp3lame/set_get.c libmp3lame/tables.c libmp3lame/takehiro.c libmp3lame/util.c libmp3lame/vbrquantize.c libmp3lame/VbrTag.c libmp3lame/version.c"
+          for PAR in "arm64-v8a aarch64-linux-android26-clang" "armeabi-v7a armv7a-linux-androideabi26-clang"; do
+            ABI=${PAR%% *}
+            CC="$BIN/${PAR##* }"
+            mkdir -p "$RAIZ/app/src/main/jniLibs/$ABI"
+            if "$CC" -shared -fPIC -O2 -w -DNDEBUG -DHAVE_CONFIG_H -DSTDC_HEADERS -DLAME_LIBRARY_BUILD -I. -Iinclude -Ilibmp3lame -Wl,-z,max-page-size=16384 -o libmp3lame.so $SRCS -lm; then
+              "$BIN/llvm-strip" --strip-unneeded libmp3lame.so || true
+              cp libmp3lame.so "$RAIZ/app/src/main/jniLibs/$ABI/libmp3lame.so"
+              echo "LAME pronto para $ABI"
+            else
+              echo "::warning::O LAME não compilou para $ABI. Nesse tipo de aparelho o conversor salva em WAV."
+            fi
+            rm -f libmp3lame.so
+          done
 
       - name: Compilar o aplicativo
         run: |
