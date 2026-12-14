@@ -494,13 +494,16 @@ jobs:
           if [ "$RODADA" -lt "$TOTAL" ]; then
             gh workflow run treinar_voz.yml -f voz="$VOZ" -f pacote="$PACOTE" -f rodada=$((RODADA + 1)) -f total=$TOTAL -f tentativa=1
             echo "Próxima rodada: $((RODADA + 1))"
+            MOTIVO="Voz $VOZ com o treino da rodada $RODADA de $TOTAL"
           else
             echo "Treino completo: $TOTAL rodadas."
-            if gh workflow run compilar_variante_auto.yml -f motivo="Voz $VOZ treinada, $TOTAL rodadas"; then
-              echo "Compilação do motor Variante iniciada."
-            else
-              echo "::warning::Não achei o compilar_variante_auto.yml. Compile o motor à mão."
-            fi
+            MOTIVO="Voz $VOZ treinada, $TOTAL rodadas"
+          fi
+          # Ao fim de cada rodada, o motor Variante ganha uma versão nova com a voz atualizada.
+          if gh workflow run compilar_variante_auto.yml -f motivo="$MOTIVO"; then
+            echo "Compilação do motor Variante iniciada."
+          else
+            echo "::warning::Não achei o compilar_variante_auto.yml. Compile o motor à mão."
           fi
 
       - name: Repetir esta rodada sozinho, se deu erro
