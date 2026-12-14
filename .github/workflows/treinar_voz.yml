@@ -7,9 +7,10 @@ name: Treinar voz
 # A cada rodada sai um áudio de teste e o modelo na versão "voz-<nome da voz>".
 # Quando a última rodada termina, a compilação do motor Variante começa sozinha.
 # Proteção do progresso: cada arquivo de progresso é conferido antes de ser enviado e depois de
-# baixado. Ficam três cópias: progresso.ckpt (fim da última rodada), progresso_anterior.ckpt
-# (a rodada antes dela) e progresso_meio.ckpt (meio da rodada). A rodada começa pela mais nova
+# baixado. Ficam as 3 últimas rodadas: progresso.ckpt, progresso_anterior.ckpt e
+# progresso_anterior2.ckpt, mais progresso_meio.ckpt (meio da rodada). A rodada começa pela mais nova
 # que estiver inteira, então um envio cortado nunca mais estraga o treino.
+# Se a máquina do GitHub cair no meio, o vigia_treinos.yml recomeça a rodada sozinho, do meio dela.
 
 on:
   workflow_dispatch:
@@ -50,6 +51,9 @@ env:
   TENTATIVA: ${{ github.event.inputs.tentativa || '1' }}
   OMP_NUM_THREADS: "4"
   MKL_NUM_THREADS: "4"
+  # Menos memória presa pelo Python durante horas de treino (as quedas da máquina perto de 1 hora e 15 minutos).
+  MALLOC_ARENA_MAX: "2"
+  MALLOC_TRIM_THRESHOLD_: "131072"
 
 jobs:
   treinar:
@@ -260,8 +264,17 @@ jobs:
           PY_EOF
           gh release view "treino-$VOZ-progresso" --json assets \
             -q '.assets[] | select(.name | endswith(".ckpt")) | "\(.updatedAt) \(.name) \(.size)"' 2>/dev/null \
-            | sort -r > candidatos.txt || true
-          echo "Arquivos de progresso no GitHub (mais novo primeiro):"
+            > todos.txt || true
+          # Ordem: o mais novo entre o fim da última rodada e o meio da rodada que caiu;
+          # depois as cópias das duas rodadas anteriores, da mais nova para a mais velha.
+          python - > candidatos.txt <<'PY_EOF'
+          linhas = [l.split() for l in open("todos.txt") if len(l.split()) == 3]
+          principais = sorted([l for l in linhas if l[1] in ("progresso.ckpt", "progresso_meio.ckpt")], key=lambda l: l[0], reverse=True)
+          reserva = [l for n in ("progresso_anterior.ckpt", "progresso_anterior2.ckpt") for l in linhas if l[1] == n]
+          for l in principais + reserva:
+              print(" ".join(l))
+          PY_EOF
+          echo "Arquivos de progresso no GitHub (na ordem em que vão ser tentados):"
           cat candidatos.txt || true
           ACHOU=""
           while read -r QUANDO NOME TAM; do
@@ -398,7 +411,16 @@ jobs:
             done
             return 1
           }
-          # Guarda o progresso de onde esta rodada começou como cópia de segurança.
+          # Guarda as 3 últimas rodadas: progresso.ckpt (esta), progresso_anterior.ckpt (a de antes)
+          # e progresso_anterior2.ckpt (a de antes dela). Se uma estragar, o treino volta para a anterior.
+          LISTA=$(gh api "repos/$GH_REPO/releases/tags/treino-$VOZ-progresso" -q '.assets[] | "\(.id) \(.name)"' 2>/dev/null || true)
+          ID2=$(echo "$LISTA" | awk '$2 == "progresso_anterior2.ckpt" {print $1}' | head -1)
+          ID1=$(echo "$LISTA" | awk '$2 == "progresso_anterior.ckpt" {print $1}' | head -1)
+          if [ -f ponto/progresso.ckpt ] && [ -n "$ID1" ]; then
+            [ -n "$ID2" ] && gh api -X DELETE "repos/$GH_REPO/releases/assets/$ID2" >/dev/null 2>&1 || true
+            gh api -X PATCH "repos/$GH_REPO/releases/assets/$ID1" -f name=progresso_anterior2.ckpt >/dev/null 2>&1 \
+              && echo "Cópia da rodada antes da anterior guardada como progresso_anterior2.ckpt." || true
+          fi
           if [ -f ponto/progresso.ckpt ]; then
             cp ponto/progresso.ckpt progresso_anterior.ckpt
             enviar progresso_anterior.ckpt || echo "::warning::Não consegui guardar a cópia anterior."
@@ -488,6 +510,15 @@ jobs:
 
       - name: Começar a próxima rodada ou compilar o motor
         run: |
+          # O total de rodadas pode ter mudado pelo Paulão Clone (botão Total de rodadas, em Meus treinos).
+          rm -rf /tmp/alvo && mkdir -p /tmp/alvo
+          if gh release download "treino-$VOZ-progresso" -p alvo.txt -D /tmp/alvo >/dev/null 2>&1; then
+            ALVO=$(tr -dc '0-9' < /tmp/alvo/alvo.txt)
+            if [ -n "$ALVO" ] && [ "$ALVO" -ge "$RODADA" ] && [ "$ALVO" -le 40 ] && [ "$ALVO" != "$TOTAL" ]; then
+              echo "Total de rodadas mudado pelo Paulão Clone: de $TOTAL para $ALVO."
+              TOTAL=$ALVO
+            fi
+          fi
           if [ "$RODADA" -lt "$TOTAL" ]; then SIT=feita; else SIT=concluido; fi
           echo "$VOZ $PACOTE $RODADA $TOTAL $TENTATIVA $SIT" > estado.txt
           gh release upload "treino-$VOZ-progresso" estado.txt --clobber || true
