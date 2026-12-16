@@ -73,7 +73,7 @@ jobs:
                       recente = 1
           print(ativo, recente)
           PY_EOF
-          TAGS=$(gh release list --limit 100 --json tagName -q '.[].tagName' | grep '^treino-.*-progresso$' || true)
+          TAGS=$(gh release list --limit 1000 --json tagName -q '.[].tagName' | grep '^treino-.*-progresso$' || true)
           for TAG in $TAGS; do
             VOZ=${TAG#treino-}
             VOZ=${VOZ%-progresso}

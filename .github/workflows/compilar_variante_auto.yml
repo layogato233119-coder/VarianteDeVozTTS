@@ -62,7 +62,7 @@ jobs:
           b64 = "".join(l.strip() for l in y[a:z].splitlines())
           tarfile.open(fileobj=io.BytesIO(base64.b64decode(b64)), mode="r:gz").extractall(".")
           PY_EOF
-          ULTIMA=$(gh release list --repo "$REPO" --limit 100 --json tagName -q '.[].tagName' | grep -E '^app-v[0-9]+\.[0-9]+$' | sed 's/^app-v//' | sort -t. -k1,1n -k2,2n | tail -1)
+          ULTIMA=$(gh release list --repo "$REPO" --limit 1000 --json tagName -q '.[].tagName' | grep -E '^app-v[0-9]+\.[0-9]+$' | sed 's/^app-v//' | sort -t. -k1,1n -k2,2n | tail -1)
           [ -z "$ULTIMA" ] && ULTIMA=1.0
           MAIOR=${ULTIMA%%.*}
           MENOR=${ULTIMA##*.}
@@ -159,7 +159,7 @@ jobs:
           FIM_TESTE
           FABER_ONNX=$(ls vits-piper-pt_BR-faber-medium/*.onnx | head -1)
           TOTAL=0
-          for TAG in $(gh release list --repo "$REPO" --limit 100 --json tagName -q '.[].tagName' | grep '^voz-' || true); do
+          for TAG in $(gh release list --repo "$REPO" --limit 1000 --json tagName -q '.[].tagName' | grep '^voz-' || true); do
             ID="${TAG#voz-}"
             echo "== Voz $ID (versão $TAG) =="
             rm -rf baixa && mkdir baixa
@@ -258,3 +258,20 @@ jobs:
           gh release delete "app-v$VER" --yes --cleanup-tag --repo "$REPO" || true
           gh release create "app-v$VER" "$APK" --repo "$REPO" --title "Variante de Voz TTS v$VER" --notes-file notas.txt --latest=false
           echo "BAIXAR O APP: https://github.com/$REPO/releases/download/app-v$VER/$APK" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Apagar as versões antigas do aplicativo (guarda as 5 mais novas)
+        # Cada rodada de treino cria uma versão nova do aplicativo. Sem esta limpeza elas se acumulam
+        # e passam de 100. Só apaga versões do aplicativo (app-v...). As vozes (voz-...) e os treinos
+        # (treino-...) nunca são tocados.
+        continue-on-error: true
+        run: |
+          gh release list --repo "$REPO" --limit 1000 --json tagName -q '.[].tagName' \
+            | grep -E '^app-v[0-9]+\.[0-9]+$' | sed 's/^app-v//' | sort -t. -k1,1n -k2,2n > versoes_app.txt || true
+          echo "Versões do aplicativo publicadas: $(wc -l < versoes_app.txt)"
+          head -n -5 versoes_app.txt | while read V; do
+            [ -z "$V" ] && continue
+            [ "$V" = "$VER" ] && continue
+            echo "Apagando a versão antiga app-v$V"
+            gh release delete "app-v$V" --yes --cleanup-tag --repo "$REPO" || true
+          done
+          echo "Ficaram: $(tail -n 5 versoes_app.txt | tr '\n' ' ')"
