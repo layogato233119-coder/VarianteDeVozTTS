@@ -62,6 +62,7 @@ jobs:
     steps:
       - name: Liberar espaço no disco e aumentar a memória
         run: |
+          echo "INICIO=$(date +%s)" >> $GITHUB_ENV
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           df -h /
           # Memória extra (swap), para o treino não derrubar a máquina quando falta memória.
@@ -94,7 +95,7 @@ jobs:
           pip install "numpy<2" "cython>=0.29,<1" "librosa>=0.9.2,<1" \
             "pytorch-lightning~=1.7.7" "torchmetrics==0.11.4" \
             "piper-phonemize==1.1.0" "onnxruntime>=1.11" onnx "sherpa-onnx==1.13.8" soundfile six tensorboard
-          pip install faster-whisper || echo "Transcrição indisponível agora; só faz falta para áudio importado."
+          pip install "faster-whisper>=1.1.0" || pip install faster-whisper || echo "Transcrição indisponível agora; só faz falta para áudio importado."
           cd piper/src/python
           pip install -e . --no-deps
           bash build_monotonic_align.sh
@@ -201,7 +202,8 @@ jobs:
                       jogados += 1
                       continue
                   segs, _ = modelo.transcribe(arq, language="pt", beam_size=5, vad_filter=False,
-                                              condition_on_previous_text=False)
+                                              condition_on_previous_text=False,
+                                              initial_prompt="Texto em português do Brasil, com acentos e pontuação corretos.")
                   segs = list(segs)
                   duvidoso = any(s.avg_logprob < -1.0 or s.no_speech_prob > 0.6 or s.compression_ratio > 2.4
                                  for s in segs)
@@ -230,6 +232,12 @@ jobs:
           gh release view "treino-$VOZ-progresso" >/dev/null 2>&1 || \
             gh release create "treino-$VOZ-progresso" --title "Progresso do treino $VOZ" --notes "Arquivos usados entre as rodadas. Não apague." --prerelease
           gh release upload "treino-$VOZ-progresso" metadata_transcrito.csv --clobber
+          echo "rápida (small), feita em $(TZ=America/Sao_Paulo date '+%d/%m às %H:%M')" > transcricao.txt
+          gh release upload "treino-$VOZ-progresso" transcricao.txt --clobber || true
+          # Para a voz nova não esperar: esta rodada usa a transcrição rápida, e a transcrição precisa
+          # (IA grande, em várias máquinas ao mesmo tempo) começa agora. As próximas rodadas usam o texto preciso.
+          gh workflow run transcrever_voz.yml -f voz="$VOZ" -f mais_rodadas=0 || echo "::warning::Falta o transcrever_voz.yml no repositório."
+          echo "Transcrição precisa pedida para as próximas rodadas." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Preparar as frases (fonemas)
         run: |
@@ -351,7 +359,14 @@ jobs:
           LIMITE=""
           python -m piper_train --help 2>/dev/null | grep -q -- "--max-phoneme-ids" && LIMITE="--max-phoneme-ids 400"
           echo "Limite de frase: ${LIMITE:-nenhum}"
-          timeout -s INT -k 3m 265m python -m piper_train \
+          # O treino desta rodada cabe no limite da máquina (355 minutos), contando o que já passou
+          # (por exemplo a transcrição da primeira rodada) e uns 45 minutos para salvar e testar no fim.
+          PASSOU=$(( ( $(date +%s) - ${INICIO:-$(date +%s)} ) / 60 ))
+          MINUTOS=$(( 355 - PASSOU - 45 ))
+          [ "$MINUTOS" -gt 265 ] && MINUTOS=265
+          [ "$MINUTOS" -lt 20 ] && MINUTOS=20
+          echo "Já passaram $PASSOU minutos. Treinando por $MINUTOS minutos."
+          timeout -s INT -k 3m ${MINUTOS}m python -m piper_train \
             --dataset-dir treino \
             --accelerator cpu \
             --devices 1 \

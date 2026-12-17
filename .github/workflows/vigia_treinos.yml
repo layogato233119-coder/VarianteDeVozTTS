@@ -8,6 +8,8 @@ name: Vigia dos treinos
 # O Paulão Clone também chama este vigia na hora, pelos botões de Meus treinos:
 # - acao "continuar": recomeça a rodada parada da voz, com a tentativa 1.
 # - acao "total": muda o total de rodadas da voz (16, 20, 24...).
+# - acao "transcrever": começa o transcrever_voz.yml (IA de transcrição precisa) para a voz, ou para
+#   todas as vozes de áudio importado com a voz "todas". O treino continua de onde parou.
 
 on:
   schedule:
@@ -15,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       acao:
-        description: "conferir, continuar ou total"
+        description: "conferir, continuar, total ou transcrever"
         default: "conferir"
       voz:
         description: "Nome da voz (para continuar ou total)"
@@ -77,7 +79,20 @@ jobs:
           for TAG in $TAGS; do
             VOZ=${TAG#treino-}
             VOZ=${VOZ%-progresso}
-            if [ "$ACAO" != "conferir" ] && [ "$VOZ" != "$VOZ_PEDIDA" ]; then continue; fi
+            if [ "$ACAO" != "conferir" ] && [ "$VOZ_PEDIDA" != "todas" ] && [ "$VOZ" != "$VOZ_PEDIDA" ]; then continue; fi
+            if [ "$ACAO" = "transcrever" ]; then
+              if gh release view "$TAG" --json assets -q '.assets[].name' 2>/dev/null | grep -qx "metadata_transcrito.csv"; then
+                if gh release view "$TAG" --json assets -q '.assets[].name' 2>/dev/null | grep -qx "pedir_transcricao.txt"; then
+                  echo "$VOZ: a transcrição precisa já está em andamento."
+                else
+                  gh workflow run transcrever_voz.yml -f voz="$VOZ" -f mais_rodadas=2
+                  echo "::notice::$VOZ: transcrição precisa começada."
+                fi
+              else
+                echo "$VOZ: voz gerada pela voz do Android, o texto já é exato. Nada para transcrever."
+              fi
+              continue
+            fi
             rm -rf est && mkdir est
             if ! gh release download "$TAG" -p estado.txt -D est >/dev/null 2>&1; then
               echo "$VOZ: sem estado.txt, nada a fazer."

@@ -1,0 +1,222 @@
+name: Transcrever voz com a IA precisa
+
+# Escuta de novo todos os pedaços do áudio importado de uma voz com a IA de transcrição mais precisa
+# (Whisper large-v3-turbo) e corrige o texto do treino, sem voltar ao início.
+# Para ser rápido, o trabalho é dividido em 6 máquinas do GitHub ao mesmo tempo.
+# Quem chama:
+# - o treinar_voz.yml, sozinho, na primeira rodada de toda voz nova de áudio importado;
+# - o vigia_treinos.yml, quando o Paulão Clone pede "Melhorar a transcrição" em Meus treinos.
+# O texto novo vai para o progresso da voz (metadata_transcrito.csv) e vale a partir da próxima rodada.
+# Se a voz já tinha terminado, ganha "mais_rodadas" rodadas a mais para aprender com o texto novo.
+
+on:
+  workflow_dispatch:
+    inputs:
+      voz:
+        description: "Nome da voz (exemplo: paulao-diferente-dos-normais)"
+        required: true
+      mais_rodadas:
+        description: "Rodadas a mais se a voz já tinha terminado (0 a 4)"
+        default: "2"
+
+run-name: "Transcrever a voz ${{ github.event.inputs.voz }} com a IA precisa"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: transcrever-${{ github.event.inputs.voz }}
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  VOZ: ${{ github.event.inputs.voz }}
+  PARTES: "6"
+
+jobs:
+  preparar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      pacote: ${{ steps.p.outputs.pacote }}
+    steps:
+      - name: Achar o pacote da voz e avisar que a transcrição começou
+        id: p
+        run: |
+          set -e
+          if ! echo "$VOZ" | grep -Eq '^[a-z0-9][a-z0-9-]{0,39}$'; then
+            echo "::error::Nome de voz inválido: $VOZ"; exit 1
+          fi
+          gh release download "treino-$VOZ-progresso" -p estado.txt -O estado.txt
+          read -r V PAC ROD TOT TENT SIT < estado.txt || true
+          if [ -z "${PAC:-}" ]; then echo "::error::estado.txt sem o nome do pacote"; exit 1; fi
+          echo "pacote=$PAC" >> "$GITHUB_OUTPUT"
+          echo "em andamento desde $(TZ=America/Sao_Paulo date '+%d/%m às %H:%M')" > pedir_transcricao.txt
+          gh release upload "treino-$VOZ-progresso" pedir_transcricao.txt --clobber
+          echo "Voz $VOZ, pacote $PAC, rodada $ROD de $TOT ($SIT)."
+
+  transcrever:
+    needs: preparar
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        parte: [0, 1, 2, 3, 4, 5]
+    steps:
+      - name: Instalar Python 3.10
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.10'
+
+      - name: Instalar a IA de transcrição
+        run: pip install "faster-whisper>=1.1.0"
+
+      - name: Baixar o pacote de treino
+        run: |
+          set -e
+          mkdir -p dados && cd dados
+          gh release download "treino-$VOZ" -p "${{ needs.preparar.outputs.pacote }}" -O treino.zip
+          unzip -q -o treino.zip && rm treino.zip
+
+      - name: Transcrever a parte ${{ matrix.parte }}
+        env:
+          PARTE: ${{ matrix.parte }}
+        run: |
+          set -e
+          cd dados
+          python - <<'PY_EOF'
+          import os, time
+          from faster_whisper import WhisperModel
+          parte, partes = int(os.environ["PARTE"]), int(os.environ["PARTES"])
+          linhas = [l.rstrip("\n") for l in open("metadata.csv", encoding="utf-8") if l.strip()]
+          alvo = []
+          for i, l in enumerate(linhas):
+              p = l.split("|", 1)
+              if (len(p) < 2 or not p[1].strip()) and i % partes == parte:
+                  alvo.append(p[0])
+          modelo, nome = None, ""
+          for n in ("large-v3-turbo", "medium", "small"):
+              try:
+                  modelo = WhisperModel(n, device="cpu", compute_type="int8", cpu_threads=4)
+                  nome = n
+                  break
+              except Exception as e:
+                  print("Modelo", n, "indisponível:", e, flush=True)
+          if modelo is None:
+              raise SystemExit("Nenhum modelo de transcrição carregou.")
+          print(f"Parte {parte}: {len(alvo)} pedaços, modelo {nome}", flush=True)
+          ini = time.time()
+          with open(f"parte_{parte}.tsv", "w", encoding="utf-8") as f:
+              f.write("#modelo\t" + nome + "\n")
+              for k, ident in enumerate(alvo):
+                  arq = os.path.join("wavs", ident + ".wav")
+                  if not os.path.exists(arq):
+                      continue
+                  segs, _ = modelo.transcribe(arq, language="pt", beam_size=5, vad_filter=False,
+                                              condition_on_previous_text=False,
+                                              initial_prompt="Texto em português do Brasil, com acentos e pontuação corretos.")
+                  segs = list(segs)
+                  duv = any(s.avg_logprob < -1.0 or s.no_speech_prob > 0.6 or s.compression_ratio > 2.4 for s in segs)
+                  texto = " ".join(s.text.strip() for s in segs).strip().replace("|", ",").replace("\t", " ")
+                  f.write(f"{ident}\t{1 if duv else 0}\t{texto}\n")
+                  if (k + 1) % 25 == 0:
+                      print(f"{k + 1} de {len(alvo)}, {time.time() - ini:.0f} s", flush=True)
+          print(f"Parte {parte} pronta em {time.time() - ini:.0f} s", flush=True)
+          PY_EOF
+
+      - name: Guardar a parte
+        uses: actions/upload-artifact@v4
+        with:
+          name: parte-${{ matrix.parte }}
+          path: dados/parte_${{ matrix.parte }}.tsv
+          retention-days: 3
+
+  juntar:
+    needs: [preparar, transcrever]
+    if: always() && needs.preparar.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Pegar as partes
+        uses: actions/download-artifact@v4
+        with:
+          pattern: parte-*
+          merge-multiple: true
+          path: partes
+
+      - name: Juntar o texto novo e guardar no progresso da voz
+        env:
+          MAIS: ${{ github.event.inputs.mais_rodadas }}
+        run: |
+          set -e
+          apagar_pedido() {
+            ID=$(gh api "repos/$GH_REPO/releases/tags/treino-$VOZ-progresso" -q '.assets[] | select(.name == "pedir_transcricao.txt") | .id' 2>/dev/null || true)
+            [ -n "$ID" ] && gh api -X DELETE "repos/$GH_REPO/releases/assets/$ID" >/dev/null 2>&1 || true
+          }
+          trap apagar_pedido EXIT
+          N=$(ls partes/parte_*.tsv 2>/dev/null | wc -l)
+          echo "Partes prontas: $N de $PARTES"
+          if [ "$N" -lt "$PARTES" ]; then
+            echo "::error::Nem todas as partes terminaram. O texto antigo continua valendo; dá para pedir de novo pelo Paulão Clone."
+            exit 1
+          fi
+          gh release download "treino-$VOZ" -p "${{ needs.preparar.outputs.pacote }}" -O treino.zip
+          unzip -p treino.zip metadata.csv > metadata_original.csv
+          gh release download "treino-$VOZ-progresso" -p metadata_transcrito.csv -O metadata_antigo.csv 2>/dev/null || : > metadata_antigo.csv
+          python - <<'PY_EOF'
+          import glob, os
+          novo, modelo = {}, ""
+          for f in glob.glob("partes/parte_*.tsv"):
+              for l in open(f, encoding="utf-8"):
+                  l = l.rstrip("\n")
+                  if l.startswith("#modelo\t"):
+                      modelo = l.split("\t", 1)[1]; continue
+                  p = l.split("\t", 2)
+                  if len(p) == 3:
+                      novo[p[0]] = (p[1] == "1", p[2].strip())
+          antigo = {}
+          for l in open("metadata_antigo.csv", encoding="utf-8"):
+              p = l.rstrip("\n").split("|", 1)
+              if len(p) == 2: antigo[p[0]] = p[1]
+          saida, mudou, jogados = [], 0, 0
+          for l in open("metadata_original.csv", encoding="utf-8"):
+              l = l.rstrip("\n")
+              if not l.strip(): continue
+              p = l.split("|", 1)
+              ident, texto = p[0], (p[1].strip() if len(p) > 1 else "")
+              if not texto:
+                  duv, texto = novo.get(ident, (True, ""))
+                  if duv or len(texto) < 3:
+                      jogados += 1
+                      continue
+                  if antigo.get(ident, "") != texto: mudou += 1
+              saida.append(ident + "|" + texto)
+          if len(saida) < 100:
+              raise SystemExit("Sobraram poucas frases com texto confiável; o texto antigo continua valendo.")
+          open("metadata_transcrito.csv", "w", encoding="utf-8").write("\n".join(saida) + "\n")
+          open("resumo.txt", "w", encoding="utf-8").write(f"{modelo}|{len(saida)}|{mudou}|{jogados}")
+          msg = f"Transcrição precisa ({modelo}): {len(saida)} frases para o treino, {mudou} com o texto corrigido, {jogados} deixadas de fora por dúvida."
+          print(msg)
+          open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8").write(msg + "\n")
+          PY_EOF
+          IFS='|' read -r MOD TOTF MUD JOG < resumo.txt
+          gh release upload "treino-$VOZ-progresso" metadata_transcrito.csv --clobber
+          echo "precisa ($MOD), feita em $(TZ=America/Sao_Paulo date '+%d/%m às %H:%M'), $MUD frases corrigidas" > transcricao.txt
+          gh release upload "treino-$VOZ-progresso" transcricao.txt --clobber
+          # Voz que já tinha terminado: algumas rodadas a mais para aprender com o texto corrigido.
+          MAIS=$(echo "${MAIS:-0}" | tr -cd '0-9'); MAIS=${MAIS:-0}; [ "$MAIS" -gt 4 ] && MAIS=4
+          if [ "$MAIS" -gt 0 ] && gh release download "treino-$VOZ-progresso" -p estado.txt -O estado.txt; then
+            read -r V PAC ROD TOT TENT SIT < estado.txt || true
+            if gh release download "treino-$VOZ-progresso" -p alvo.txt -O alvo_atual.txt 2>/dev/null; then
+              A=$(tr -dc '0-9' < alvo_atual.txt); [ -n "$A" ] && [ "$A" -ge "${ROD:-0}" ] && TOT=$A
+            fi
+            if { [ "$SIT" = "feita" ] || [ "$SIT" = "concluido" ]; } && [ "${ROD:-0}" -ge "${TOT:-0}" ]; then
+              echo $((ROD + MAIS)) > alvo.txt
+              gh release upload "treino-$VOZ-progresso" alvo.txt --clobber
+              echo "A voz tinha terminado: vai treinar mais $MAIS rodadas com o texto corrigido." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
