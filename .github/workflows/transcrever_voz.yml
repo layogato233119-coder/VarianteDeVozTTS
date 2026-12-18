@@ -198,12 +198,12 @@ jobs:
           if len(saida) < 100:
               raise SystemExit("Sobraram poucas frases com texto confiável; o texto antigo continua valendo.")
           open("metadata_transcrito.csv", "w", encoding="utf-8").write("\n".join(saida) + "\n")
-          open("resumo.txt", "w", encoding="utf-8").write(f"{modelo}|{len(saida)}|{mudou}|{jogados}")
+          open("resumo.txt", "w", encoding="utf-8").write(f"{modelo}|{len(saida)}|{mudou}|{jogados}\n")
           msg = f"Transcrição precisa ({modelo}): {len(saida)} frases para o treino, {mudou} com o texto corrigido, {jogados} deixadas de fora por dúvida."
           print(msg)
           open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8").write(msg + "\n")
           PY_EOF
-          IFS='|' read -r MOD TOTF MUD JOG < resumo.txt
+          IFS='|' read -r MOD TOTF MUD JOG < resumo.txt || true
           gh release upload "treino-$VOZ-progresso" metadata_transcrito.csv --clobber
           echo "precisa ($MOD), feita em $(TZ=America/Sao_Paulo date '+%d/%m às %H:%M'), $MUD frases corrigidas" > transcricao.txt
           gh release upload "treino-$VOZ-progresso" transcricao.txt --clobber
