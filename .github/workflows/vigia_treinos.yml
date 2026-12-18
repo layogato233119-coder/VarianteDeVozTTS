@@ -10,6 +10,9 @@ name: Vigia dos treinos
 # - acao "total": muda o total de rodadas da voz (16, 20, 24...).
 # - acao "transcrever": começa o transcrever_voz.yml (IA de transcrição precisa) para a voz, ou para
 #   todas as vozes de áudio importado com a voz "todas". O treino continua de onde parou.
+# - acao "recomecar": recomeça a voz do zero, a partir da voz Faber, com o mesmo pacote de treino.
+#   Apaga só o progresso antigo (versão treino-<voz>-progresso). Valor = total de rodadas (padrão 24).
+#   A voz da última rodada continua no motor até a rodada 1 nova terminar.
 
 on:
   schedule:
@@ -17,13 +20,13 @@ on:
   workflow_dispatch:
     inputs:
       acao:
-        description: "conferir, continuar, total ou transcrever"
+        description: "conferir, continuar, total, transcrever ou recomecar"
         default: "conferir"
       voz:
         description: "Nome da voz (para continuar ou total)"
         default: ""
       valor:
-        description: "Novo total de rodadas (para total)"
+        description: "Novo total de rodadas (para total ou recomecar)"
         default: ""
 
 run-name: "Vigia dos treinos${{ github.event.inputs.acao && github.event.inputs.acao != 'conferir' && format(': {0} {1} {2}', github.event.inputs.acao, github.event.inputs.voz, github.event.inputs.valor) || '' }}"
@@ -104,6 +107,30 @@ jobs:
               continue
             fi
             TOT=${TOT:-16}; TENT=${TENT:-1}; SIT=${SIT:-rodando}
+            # Recomeçar do zero: só para uma voz escolhida pelo nome, nunca para todas.
+            if [ "$ACAO" = "recomecar" ]; then
+              if [ -z "$VOZ_PEDIDA" ] || [ "$VOZ_PEDIDA" = "todas" ]; then
+                echo "::error::Para recomeçar do zero, escreva o nome de uma voz só."
+                exit 1
+              fi
+              NOVO_TOT=${VALOR:-24}
+              [ -z "$NOVO_TOT" ] && NOVO_TOT=24
+              if [ "$NOVO_TOT" -lt 1 ]; then NOVO_TOT=24; fi
+              if [ "$NOVO_TOT" -gt 40 ]; then NOVO_TOT=40; fi
+              read -r ATIVO RECENTE <<< "$(python3 olhar.py "$VOZ")"
+              if [ "$ATIVO" = "1" ]; then
+                echo "::error::A voz $VOZ está treinando agora. Espere a rodada terminar ou cancele a rodada, e peça de novo."
+                exit 1
+              fi
+              echo "$VOZ: apagando o progresso antigo (pacote de treino $PAC fica guardado)."
+              if ! gh release delete "$TAG" --yes; then
+                echo "::error::Não consegui apagar o progresso antigo da voz $VOZ. Nada foi mudado."
+                exit 1
+              fi
+              gh workflow run treinar_voz.yml -f voz="$VOZ" -f pacote="$PAC" -f rodada=1 -f total="$NOVO_TOT" -f tentativa=1
+              echo "::notice::$VOZ: recomeçada do zero, rodada 1 de $NOVO_TOT, a partir da voz Faber."
+              continue
+            fi
             # Total pedido pelo Paulão Clone.
             if [ "$ACAO" = "total" ] && [ -n "$VALOR" ]; then
               if [ "$VALOR" -lt "$ROD" ]; then VALOR=$ROD; fi
