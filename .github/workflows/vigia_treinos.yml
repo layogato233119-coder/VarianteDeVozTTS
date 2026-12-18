@@ -49,7 +49,7 @@ env:
 jobs:
   vigiar:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Conferir os treinos e resolver o que parou
         run: |
@@ -117,16 +117,38 @@ jobs:
               [ -z "$NOVO_TOT" ] && NOVO_TOT=24
               if [ "$NOVO_TOT" -lt 1 ]; then NOVO_TOT=24; fi
               if [ "$NOVO_TOT" -gt 40 ]; then NOVO_TOT=40; fi
-              read -r ATIVO RECENTE <<< "$(python3 olhar.py "$VOZ")"
-              if [ "$ATIVO" = "1" ]; then
-                echo "::error::A voz $VOZ está treinando agora. Espere a rodada terminar ou cancele a rodada, e peça de novo."
-                exit 1
+              # Se a voz está treinando, cancela a rodada e espera ela terminar de verdade
+              # (os passos finais dela ainda gravam arquivos), antes de apagar o progresso.
+              gh run list --workflow treinar_voz.yml --limit 60 --json databaseId,status,displayTitle \
+                -q ".[] | select(.displayTitle | startswith(\"Treinar a voz $VOZ,\")) | select(.status != \"completed\") | .databaseId" > ativos.txt || true
+              if [ -s ativos.txt ]; then
+                while read -r ID; do
+                  [ -n "$ID" ] && gh run cancel "$ID" && echo "$VOZ: rodada em andamento ($ID) cancelada."
+                done < ativos.txt
+                for ESPERA in $(seq 1 36); do
+                  sleep 10
+                  RESTA=0
+                  while read -r ID; do
+                    [ -z "$ID" ] && continue
+                    ST=$(gh run view "$ID" --json status -q .status 2>/dev/null || echo completed)
+                    [ "$ST" != "completed" ] && RESTA=1
+                  done < ativos.txt
+                  [ "$RESTA" = "0" ] && break
+                done
+                if [ "$RESTA" = "1" ]; then
+                  echo "::error::A rodada da voz $VOZ não terminou de cancelar a tempo. Peça para recomeçar de novo daqui a alguns minutos."
+                  exit 1
+                fi
               fi
               echo "$VOZ: apagando o progresso antigo (pacote de treino $PAC fica guardado)."
               if ! gh release delete "$TAG" --yes; then
                 echo "::error::Não consegui apagar o progresso antigo da voz $VOZ. Nada foi mudado."
                 exit 1
               fi
+              # Tira da lista os áudios de teste das rodadas antigas. O modelo da voz fica, para o motor continuar falando.
+              gh release view "voz-$VOZ" --json assets -q '.assets[].name' 2>/dev/null | grep -E '^teste-rodada-[0-9]+\.wav$' | while read -r ARQ; do
+                gh release delete-asset "voz-$VOZ" "$ARQ" -y && echo "$VOZ: teste antigo $ARQ apagado."
+              done || true
               gh workflow run treinar_voz.yml -f voz="$VOZ" -f pacote="$PAC" -f rodada=1 -f total="$NOVO_TOT" -f tentativa=1
               echo "::notice::$VOZ: recomeçada do zero, rodada 1 de $NOVO_TOT, a partir da voz Faber."
               continue
