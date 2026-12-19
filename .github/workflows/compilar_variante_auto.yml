@@ -103,6 +103,11 @@ jobs:
           curl -fsSL -o faber.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-pt_BR-faber-medium.tar.bz2"
           tar xf faber.tar.bz2
           cp -r vits-piper-pt_BR-faber-medium/espeak-ng-data app/src/main/assets/espeak-ng-data
+          # Só os dicionários de pronúncia que as vozes usam: português, e inglês e espanhol para palavras de fora.
+          for DIC in app/src/main/assets/espeak-ng-data/*_dict; do
+            case "$(basename "$DIC")" in pt_dict|en_dict|es_dict) ;; *) rm -f "$DIC" ;; esac
+          done
+          test -s app/src/main/assets/espeak-ng-data/pt_dict
           du -sh app/src/main/assets/espeak-ng-data
 
       - name: Instalar o Python 3.11
@@ -159,6 +164,114 @@ jobs:
           FIM_TESTE
           FABER_ONNX=$(ls vits-piper-pt_BR-faber-medium/*.onnx | head -1)
           TOTAL=0
+          cat > meia.py <<'FIM_MEIA'
+          #!/usr/bin/env python3
+          """Guarda os pesos de uma voz (.onnx) em meia precisão (16 bits), com metade do tamanho.
+          Na hora de carregar, o motor volta tudo para 32 bits (nó Cast, resolvido uma vez só na carga), e a conta da fala é a
+          mesma de antes, na mesma velocidade. Não precisa de nenhum pacote além do numpy.
+          Uso: python3 meia.py entrada.onnx saida.onnx"""
+          import sys
+          import numpy as np
+
+          def varint(b, i):
+              r = s = 0
+              while True:
+                  c = b[i]; i += 1
+                  r |= (c & 127) << s; s += 7
+                  if c < 128: return r, i
+
+          def campos(b):
+              i, n = 0, len(b)
+              while i < n:
+                  ini = i
+                  k, i = varint(b, i)
+                  f, w = k >> 3, k & 7
+                  if w == 0: v, i = varint(b, i)
+                  elif w == 2:
+                      t, i = varint(b, i); v = b[i:i + t]; i += t
+                  elif w == 5: v = b[i:i + 4]; i += 4
+                  elif w == 1: v = b[i:i + 8]; i += 8
+                  else: raise ValueError("formato desconhecido")
+                  yield f, w, v, b[ini:i]
+
+          def num(n):
+              o = bytearray()
+              while True:
+                  if n < 128: o.append(n); return bytes(o)
+                  o.append(n & 127 | 128); n >>= 7
+
+          def cp(f, v): return num(f << 3 | 2) + num(len(v)) + bytes(v)
+          def ci(f, v): return num(f << 3) + num(v)
+
+          def peso(t, minimo):
+              """Devolve (tensor em 16 bits, nó Cast) ou None se este peso não deve mudar."""
+              dims, tipo, nome, cru, solto = [], 0, b"", None, []
+              for f, w, v, _ in campos(t):
+                  if f == 1: dims += [v] if w == 0 else list(_pack(v))
+                  elif f == 2: tipo = v
+                  elif f == 8: nome = bytes(v)
+                  elif f == 9: cru = v
+                  elif f == 4: solto.append(bytes(v))
+                  elif f in (13, 14): return None
+              if tipo != 1 or not nome: return None
+              a = np.frombuffer(cru if cru is not None else b"".join(solto), dtype="<f4")
+              if a.size < minimo or a.size != int(np.prod(dims)) or not np.isfinite(a).all() or np.abs(a).max() > 60000: return None
+              m = a.astype("<f2")
+              novo = nome + b"__16"
+              tensor = b"".join(ci(1, d) for d in dims) + ci(2, 10) + cp(8, novo) + cp(9, m.tobytes())
+              atr = cp(1, b"to") + ci(3, 1) + ci(20, 2)
+              no = cp(1, novo) + cp(2, nome) + cp(3, nome + b"__volta") + cp(4, b"Cast") + cp(5, atr)
+              return tensor, no
+
+          def _pack(v):
+              i = 0
+              while i < len(v):
+                  x, i = varint(v, i); yield x
+
+          def converter(dados, minimo=512):
+              fora, quantos = [], 0
+              for f, w, v, cru in campos(dados):
+                  if f != 7 or w != 2:
+                      fora.append(bytes(cru)); continue
+                  nos, resto = [], []
+                  for gf, gw, gv, gcru in campos(v):
+                      p = peso(gv, minimo) if gf == 5 and gw == 2 else None
+                      if p:
+                          resto.append(cp(5, p[0])); nos.append(cp(1, p[1])); quantos += 1
+                      else: resto.append(bytes(gcru))
+                  fora.append(cp(7, b"".join(nos) + b"".join(resto)))
+              return b"".join(fora), quantos
+
+          if __name__ == "__main__":
+              d = open(sys.argv[1], "rb").read()
+              s, q = converter(memoryview(d))
+              if q == 0: sys.exit("Nenhum peso para converter.")
+              open(sys.argv[2], "wb").write(s)
+              print(f"{q} pesos em 16 bits: de {len(d) / 1e6:.1f} MB para {len(s) / 1e6:.1f} MB.")
+          FIM_MEIA
+          cat > comparar.py <<'FIM_COMPARA'
+          # Gera a mesma frase com a voz inteira e com a voz de metade do tamanho, sem sorteio, e compara o som.
+          import sys
+          import numpy as np
+          import onnxruntime as ort
+          a, b = sys.argv[1:3]
+          ids = np.array([[1, 0, 20, 0, 27, 0, 120, 0, 35, 0, 3, 0, 18, 0, 26, 0, 31, 0, 14, 0, 2]], np.int64)
+          sa, sb = (ort.InferenceSession(m, providers=["CPUExecutionProvider"]) for m in (a, b))
+          notas = []
+          for vel in (1.15, 1.0, 1.31, 1.07, 1.22, 0.93, 1.4):
+              d = {"input": ids, "input_lengths": np.array([ids.shape[1]], np.int64), "scales": np.array([0, vel, 0], np.float32)}
+              x, y = sa.run(None, d)[0].ravel(), sb.run(None, d)[0].ravel()
+              # Um quadro a mais ou a menos (11 milésimos) é só arredondamento da duração.
+              if not np.isfinite(y).all() or abs(len(x) - len(y)) > 768:
+                  sys.exit("A voz menor saiu diferente.")
+              if len(x) == len(y):
+                  notas.append(10 * np.log10((x ** 2).mean() / max(float(((x - y) ** 2).mean()), 1e-20)))
+          if len(notas) < 2:
+              sys.exit("Não deu para comparar.")
+          print(f"Diferença entre a voz inteira e a menor: {min(notas):.1f} decibéis abaixo da voz, em {len(notas)} comparações.")
+          sys.exit(0 if min(notas) >= 30 else "A diferença passou do limite.")
+          FIM_COMPARA
+          python3 -m pip install --quiet onnxruntime || echo "::warning::Sem onnxruntime para comparar. As vozes ficam no tamanho inteiro."
           for TAG in $(gh release list --repo "$REPO" --limit 1000 --json tagName -q '.[].tagName' | grep '^voz-' || true); do
             ID="${TAG#voz-}"
             echo "== Voz $ID (versão $TAG) =="
@@ -169,10 +282,20 @@ jobs:
               echo "A voz $ID não tem modelo ou tokens.txt. Pulando."
               continue
             fi
-            if python3 testar_voz.py "$MODELO" baixa/tokens.txt vits-piper-pt_BR-faber-medium/espeak-ng-data "$FABER_ONNX"; then
+            if python3 testar_voz.py "$MODELO" baixa/tokens.txt app/src/main/assets/espeak-ng-data "$FABER_ONNX"; then
               D=app/src/main/assets/vozes/$ID
               mkdir -p "$D"
-              cp "$MODELO" "$D/model.onnx"
+              # Metade do tamanho: só entra se funcionar no motor e se o som for igual ao da voz inteira.
+              # Se qualquer conferência falhar, vai a voz inteira, como antes.
+              if python3 meia.py "$MODELO" baixa/menor.modelo && python3 comparar.py "$MODELO" baixa/menor.modelo \
+                 && python3 testar_voz.py baixa/menor.modelo baixa/tokens.txt app/src/main/assets/espeak-ng-data "$FABER_ONNX"; then
+                cp baixa/menor.modelo "$D/model.onnx"
+                echo "Voz $ID com metade do tamanho."
+              else
+                echo "::warning::A voz $ID foi no tamanho inteiro."
+                cp "$MODELO" "$D/model.onnx"
+              fi
+              sha256sum "$MODELO" | cut -c1-40 > "$D/marca.txt"
               cp baixa/tokens.txt "$D/tokens.txt"
               python3 -c "import sys,re; n=re.sub(r'[-_ ]*tts$', '', sys.argv[1], flags=re.I); print(' '.join(p[:1].upper() + p[1:] for p in re.split(r'[-_]+', n) if p))" "$ID" > "$D/nome.txt"
               TOTAL=$((TOTAL+1))
