@@ -313,6 +313,235 @@ jobs:
             exit 1
           fi
 
+      - name: Gravar e conferir as letras da caixa de edição de cada voz
+        # Cada voz fala cada letra e número de vários jeitos, um reconhecedor de fala escuta e fica a melhor gravação.
+        # O resultado fica guardado na versão "letras-das-vozes": só a voz que mudou é refeita. Se algo falhar aqui,
+        # o aplicativo é montado do mesmo jeito e faz as letras no aparelho.
+        continue-on-error: true
+        timeout-minutes: 25
+        run: |
+          cat > letras.py <<'FIM_LETRAS'
+          """Letras e números da caixa de edição: cada voz fala cada um de vários jeitos, um reconhecedor de fala escuta, e fica a melhor gravação.
+          O resultado fica guardado de uma compilação para a outra: só a voz que mudou é refeita.
+          Uso: python letras.py <pasta vozes> <espeak-ng-data> <pasta do reconhecedor> <pasta guardadas> <minutos>"""
+          import os, shutil, struct, sys, time, traceback, unicodedata
+          import numpy as np
+          import sherpa_onnx
+
+          # nome gravado no aplicativo: (grafias para o motor, respostas certas, respostas quase certas)
+          ITENS = {
+           "a": (["a", "á", "ah", "há"], "a ah", ""), "bê": (["bê", "be", "bêh"], "b be", ""), "cê": (["cê", "sê"], "c ce se", ""),
+           "dê": (["dê", "dêh"], "d de", ""), "e": (["e", "eh", "hé"], "e é eh", "ae"), "éfe": (["éfe", "éffe"], "f efe", ""),
+           "gê": (["gê", "jê"], "g ge j", ""), "agá": (["agá", "hagá", "a gá"], "h aga", ""), "i": (["i", "ih", "hi"], "i", "e ii"),
+           "jota": (["jota", "jóta"], "j jota", ""), "cá": (["cá", "ká", "cah"], "k ca ka", ""), "éle": (["éle", "élle"], "l ele", ""),
+           "ême": (["ême", "êmi", "hême"], "m eme", "em"), "êne": (["êne", "êni", "hêne"], "n ene", "en"), "o": (["o", "ó", "hó"], "o oh", ""),
+           "pê": (["pê", "pêh"], "p pe", ""), "quê": (["quê", "kê", "quêh"], "q que", "k"), "érre": (["érre", "érri", "hérre"], "r erre", ""),
+           "ésse": (["ésse", "éce"], "s esse", ""), "tê": (["tê", "têh"], "t te", ""), "u": (["u", "uh", "hu"], "u uh", "o oh"),
+           "vê": (["vê", "vêh"], "v ve", ""), "dáblio": (["dáblio", "dábliu"], "w dabliu dablio", ""), "xis": (["xis", "chis"], "x xis chis", ""),
+           "ípsilon": (["ípsilon", "ípsilom"], "y ipsilon epsilon ipsilom", ""), "zê": (["zê", "zêh"], "z ze", ""),
+           "zero": (["zero"], "0 zero", ""), "um": (["um", "hum"], "1 um", ""), "dois": (["dois"], "2 dois", ""), "três": (["três"], "3 tres", ""),
+           "quatro": (["quatro"], "4 quatro", ""), "cinco": (["cinco"], "5 cinco", ""), "seis": (["seis"], "6 seis", ""),
+           "sete": (["sete"], "7 sete", ""), "oito": (["oito"], "8 oito", ""), "nove": (["nove"], "9 nove", "")}
+          NUMEROS = set(list(ITENS)[26:])
+          APOIO = ["Digite agora a letra", "A palavra começa com a letra", "Alternativa"]
+          APOIO_N = ["Digite agora o número", "O resultado é", "Eu escolhi o número"]
+          VERSAO = "1"
+
+          def nz(s):
+              return "".join(c for c in unicodedata.normalize("NFD", s.lower()) if c.isalnum())
+
+          def rms(a, tx):
+              q = tx // 100
+              n = len(a) // q
+              return np.sqrt((a[:n * q].reshape(n, q).astype(np.float64) ** 2).mean(1)), q
+
+          def aparar(a, tx):
+              k = np.nonzero(np.abs(a) >= .005)[0]
+              if len(k) == 0: return a[:0]
+              a = a[max(0, k[0] - int(tx * .030)):min(len(a) - 1, k[-1] + int(tx * .070)) + 1].copy()
+              f = min(len(a) // 4, int(tx * .004))
+              if f > 0:
+                  a[:f] *= np.linspace(0, 1, f, dtype=np.float32)
+                  a[-f:] *= np.linspace(1, 0, f, dtype=np.float32)
+              return a
+
+          def silencios(a, tx, de, ate, minimo=3):
+              """Fins das pausas entre dois pontos da fala (frações do trecho falado)."""
+              r, q = rms(a, tx)
+              if len(r) < 10 or r.max() <= 0: return []
+              v = np.nonzero(r > r.max() * .05)[0]
+              i0, i1 = v[0], v[-1]
+              i, f = int(i0 + (i1 - i0) * de), int(i0 + (i1 - i0) * ate)
+              s = []
+              while i < f:
+                  if r[i] < r.max() * .05:
+                      j = i
+                      while j < len(r) and r[j] < r.max() * .05: j += 1
+                      if j - i >= minimo: s.append((j - i, i, j))
+                      i = j
+                  else: i += 1
+              return [(t, max(i, j - 2) * q, (i + j) / 2) for t, i, j in s], (i0 + i1) / 2
+
+          def abrir_voz(pasta, dados):
+              v = sherpa_onnx.OfflineTtsVitsModelConfig(model=pasta + "/model.onnx", tokens=pasta + "/tokens.txt", data_dir=dados,
+                                                        noise_scale=.5, noise_scale_w=.4)
+              return sherpa_onnx.OfflineTts(sherpa_onnx.OfflineTtsConfig(
+                  model=sherpa_onnx.OfflineTtsModelConfig(vits=v, num_threads=os.cpu_count() or 2)))
+
+          def abrir_ouvido(p):
+              return sherpa_onnx.OfflineRecognizer.from_transducer(
+                  encoder=p + "/encoder.int8.onnx", decoder=p + "/decoder.int8.onnx", joiner=p + "/joiner.int8.onnx", tokens=p + "/tokens.txt",
+                  num_threads=os.cpu_count() or 2, model_type="nemo_transducer")
+
+          class Voz:
+              def __init__(s, pasta, dados, ouvido):
+                  s.t, s.o = abrir_voz(pasta, dados), ouvido
+                  s.tx = s.t.sample_rate
+                  s.z = np.zeros(int(s.tx * .27), np.float32)
+                  s.fim = np.zeros(int(s.tx * .5), np.float32)
+                  s.apoio = {a: aparar(s.fala(a, 1.0), s.tx) for a in APOIO + APOIO_N}
+
+              def fala(s, texto, vel):
+                  return np.asarray(s.t.generate(texto, sid=0, speed=vel).samples, dtype=np.float32)
+
+              def ouvir(s, partes):
+                  st = s.o.create_stream()
+                  st.accept_waveform(s.tx, np.concatenate(partes))
+                  s.o.decode_stream(st)
+                  return st.result.text
+
+              def nota(s, som, certas, quase, apoios, tudo=False):
+                  n = 0.0
+                  ouvido = []
+                  for k_a, a in enumerate(apoios):
+                      # Reprovada na primeira frase de apoio: não vale gastar tempo com as outras.
+                      if k_a == 1 and n == 0 and not tudo: break
+                      x = nz(s.ouvir([s.z, s.apoio[a], s.z, som, s.fim]))
+                      k = nz(a)
+                      x = x[len(k):] if x.startswith(k) else "?" + x
+                      ouvido.append(x)
+                      n += 1.0 if x in certas else (0.5 if x in quase else 0.0)
+                  return n, ouvido
+
+              def receitas(s, g, numero):
+                  """Jeitos diferentes de dizer o mesmo nome: sozinho, duas vezes e no fim de uma frase."""
+                  ponte = "Digite o número" if numero else "Digite a letra"
+                  for volta in range(4):
+                      x = g[volta % len(g)]
+                      for vel in (.85, 1.0):
+                          yield "só", [s.fala(x + ".", vel)]
+                          a = s.fala(x + ", " + x + ".", vel)
+                          q = silencios(a, s.tx, .25, .75)
+                          if q and q[0]: yield "par", [a[min(q[0], key=lambda p: abs(p[2] - q[1]) - p[0])[1]:]]
+                          a = s.fala(ponte + ", " + x + ".", vel)
+                          q = silencios(a, s.tx, .35, .97)
+                          if q and q[0]: yield "frase", [a[p[1]:] for p in sorted(q[0], reverse=True)[:2]]
+
+              def escolher(s, nome):
+                  g, certas, quase = ITENS[nome]
+                  certas, quase = [nz(c) for c in certas.split()], [nz(c) for c in quase.split()]
+                  ap = APOIO_N if nome in NUMEROS else APOIO
+                  feitos, cheios, vistos = [], 0, []
+                  for jeito, sons in s.receitas(g, nome in NUMEROS):
+                      for som in sons:
+                          som = aparar(som, s.tx)
+                          if not .12 < len(som) / s.tx < 1.3: continue
+                          n, o = s.nota(som, certas, quase, ap)
+                          vistos += o
+                          feitos.append((n, len(som), jeito, som))
+                          if n >= len(ap): cheios += 1
+                      if cheios >= 2: break
+                  if not feitos: return None
+                  if max(f[0] for f in feitos) == 0:
+                      # Nenhuma passou na primeira frase: as 6 primeiras são ouvidas nas outras também.
+                      feitos = [(s.nota(f[3], certas, quase, ap, True)[0],) + f[1:] for f in feitos[:6]]
+                  topo = max(f[0] for f in feitos)
+                  bons = [f for f in feitos if f[0] == topo]
+                  # Entre as melhores, a de duração mais comum: nem corrida, nem arrastada.
+                  alvo = float(np.median([f[1] for f in bons]))
+                  m = min(bons, key=lambda f: abs(f[1] - alvo))
+                  return m[0] / len(ap), m[2], m[3], vistos
+
+          def fazer(voz, saida):
+              """Grava <saida>: LTR1, taxa, e para cada nome a nota e o som em 16 bits. Só entram as gravações aprovadas."""
+              blocos, rel = [], []
+              for nome in ITENS:
+                  r = voz.escolher(nome)
+                  if r is None: rel.append((nome, 0, "")); continue
+                  nota, jeito, som, vistos = r
+                  rel.append((nome, nota, jeito))
+                  if nota < .5: print("  fraca:", nome, round(nota, 2), sorted(set(vistos))[:8], flush=True)
+                  if nota < .45: continue
+                  b = nome.encode("utf-8")
+                  pcm = (np.clip(som, -1, 1) * 32767).astype("<i2").tobytes()
+                  blocos.append(struct.pack("<HI", len(b), len(pcm)) + b + pcm)
+              with open(saida, "wb") as f:
+                  f.write(b"LTR1" + struct.pack("<II", voz.tx, len(blocos)) + b"".join(blocos))
+              return rel
+
+          def main():
+              vozes, dados, ouv, guard, minutos = sys.argv[1:6]
+              fim = time.time() + float(minutos) * 60
+              os.makedirs(guard, exist_ok=True)
+              fila, ouvido, gasto = [], None, 150.0
+              for so in sorted(os.listdir(vozes)):
+                  d = os.path.join(vozes, so)
+                  if not os.path.isfile(d + "/model.onnx"): continue
+                  marca = open(d + "/marca.txt").read().strip() + " " + VERSAO
+                  g = os.path.join(guard, "letras-" + so)
+                  tem = os.path.isfile(g + ".bin") and os.path.isfile(g + ".txt")
+                  if tem: shutil.copy(g + ".bin", d + "/letras.bin")
+                  if tem and open(g + ".txt").read().strip() == marca:
+                      print(so + ": letras já conferidas.")
+                      continue
+                  fila.append((tem, so, marca))
+              # Primeiro as vozes que ainda não têm letras. A que só mudou de rodada usa as da rodada anterior até chegar a vez dela.
+              for tem, so, marca in sorted(fila):
+                  if time.time() + gasto > fim:
+                      print(so + (": fica com as letras da rodada anterior" if tem else ": letras feitas no aparelho") + " por enquanto; a próxima compilação continua.")
+                      continue
+                  ini = time.time()
+                  d, g = os.path.join(vozes, so), os.path.join(guard, "letras-" + so)
+                  try:
+                      ouvido = ouvido or abrir_ouvido(ouv)
+                      rel = fazer(Voz(d, dados, ouvido), g + ".novo")
+                      boas = sum(1 for r in rel if r[1] >= .45)
+                      if boas < 12: raise RuntimeError(f"só {boas} letras aprovadas")
+                      os.replace(g + ".novo", g + ".bin")
+                      open(g + ".txt", "w").write(marca + "\n")
+                      shutil.copy(g + ".bin", d + "/letras.bin")
+                      open(os.path.join(guard, "novas.txt"), "a").write(so + "\n")
+                      gasto = time.time() - ini
+                      print(f"{so}: {sum(1 for r in rel if r[1] >= .99)} perfeitas, {sum(1 for r in rel if .45 <= r[1] < .99)} boas, "
+                            f"{sum(1 for r in rel if r[1] < .45)} reprovadas de {len(rel)}, {os.path.getsize(g + '.bin') // 1024} KB, {gasto:.0f} s", flush=True)
+                      print("   " + " ".join(f"{n}:{q:.2f}" for n, q, j in rel if q < .99))
+                  except Exception:
+                      traceback.print_exc()
+                      print(so + ": as letras não ficaram prontas. O aplicativo faz as letras no aparelho.")
+
+          if __name__ == "__main__":
+              main()
+          FIM_LETRAS
+          V=app/src/main/assets/vozes
+          D=app/src/main/assets/espeak-ng-data
+          mkdir -p letras_guardadas
+          gh release download letras-das-vozes --repo "$REPO" --dir letras_guardadas --pattern 'letras-*' || echo "Ainda não há letras guardadas."
+          python3 letras.py "$V" "$D" nenhum letras_guardadas 0 | tee letras.log
+          if grep -q "por enquanto" letras.log; then
+            O=sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8
+            curl -fsSL --retry 3 -o ouvido.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$O.tar.bz2"
+            tar xjf ouvido.tar.bz2 && rm ouvido.tar.bz2
+            python3 letras.py "$V" "$D" "$O" letras_guardadas 14
+            rm -rf "$O"
+          fi
+          if [ -s letras_guardadas/novas.txt ]; then
+            gh release view letras-das-vozes --repo "$REPO" > /dev/null 2>&1 || gh release create letras-das-vozes --repo "$REPO" --title "Letras das vozes" --notes "Letras e números da caixa de edição, conferidos por um reconhecedor de fala. Usado na compilação do Variante." --latest=false
+            while read -r ID; do
+              gh release upload letras-das-vozes "letras_guardadas/letras-$ID.bin" "letras_guardadas/letras-$ID.txt" --repo "$REPO" --clobber || echo "::warning::As letras da voz $ID não foram guardadas."
+            done < letras_guardadas/novas.txt
+          fi
+          echo "Vozes com letras conferidas: $(find "$V" -name letras.bin | wc -l)"
+
       - name: Escrever as novidades com o número certo do aplicativo, do motor e das vozes
         run: |
           python3 - <<'PY_NOV'
