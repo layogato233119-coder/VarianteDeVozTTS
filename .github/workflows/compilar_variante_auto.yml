@@ -72,10 +72,7 @@ jobs:
           echo "VER=$VER" >> "$GITHUB_ENV"
           sed -i -E "s/versionCode = [0-9]+/versionCode = $CODIGO/; s/versionName = \"[^\"]*\"/versionName = \"$VER\"/" app/build.gradle.kts
           grep -n "versionCode\|versionName" app/build.gradle.kts
-          N=app/src/main/assets/novidades.txt
-          { echo "Versão $VER"; echo "- $MOTIVO."; echo "- Todas as vozes treinadas, com o treino mais recente, estão dentro do aplicativo."; echo; cat "$N"; } > novidades.tmp
-          mv novidades.tmp "$N"
-          head -5 "$N"
+          printf '%s\n' "$MOTIVO" > motivo.txt
 
       - name: Colocar a chave de assinatura do Faber
         run: |
@@ -297,6 +294,12 @@ jobs:
               fi
               sha256sum "$MODELO" | cut -c1-40 > "$D/marca.txt"
               cp baixa/tokens.txt "$D/tokens.txt"
+              # A rodada de treino desta voz, para o aplicativo mostrar o número certo.
+              ROD=$(gh release view "$TAG" --repo "$REPO" --json assets -q '[.assets[]|select(.name|startswith("teste-rodada-"))]|sort_by(.updatedAt)|last|.name // ""' 2>/dev/null | tr -cd '0-9' || true)
+              TOT=$(curl -fsSL "https://github.com/$REPO/releases/download/treino-$ID-progresso/estado.txt" 2>/dev/null | head -1 | awk '{print $4}' | tr -cd '0-9' || true)
+              if [ -n "$ROD" ]; then
+                if [ -n "$TOT" ] && [ "$ROD" -le "$TOT" ]; then echo "$ROD de $TOT" > "$D/rodada.txt"; else echo "$ROD" > "$D/rodada.txt"; fi
+              fi
               python3 -c "import sys,re; n=re.sub(r'[-_ ]*tts$', '', sys.argv[1], flags=re.I); print(' '.join(p[:1].upper() + p[1:] for p in re.split(r'[-_]+', n) if p))" "$ID" > "$D/nome.txt"
               TOTAL=$((TOTAL+1))
               ls -la "$D"
@@ -309,6 +312,28 @@ jobs:
             echo "::error::Nenhuma voz treinada funcionou. O aplicativo não foi montado."
             exit 1
           fi
+
+      - name: Escrever as novidades com o número certo do aplicativo, do motor e das vozes
+        run: |
+          python3 - <<'PY_NOV'
+          import glob, os
+          A = "app/src/main/assets/"
+          ver = os.environ["VER"]
+          motivo = open("motivo.txt", encoding="utf-8").read().strip().rstrip(".") or "Vozes atualizadas com o treino mais recente"
+          motor = open(A + "motor.txt", encoding="utf-8").read().strip() if os.path.exists(A + "motor.txt") else ""
+          vozes = []
+          for d in sorted(glob.glob(A + "vozes/*/")):
+              nome = open(d + "nome.txt", encoding="utf-8").read().strip()
+              r = open(d + "rodada.txt", encoding="utf-8").read().strip() if os.path.exists(d + "rodada.txt") else ""
+              vozes.append(nome + (", rodada " + r if r else ""))
+          linha = "- Vozes dentro do aplicativo: " + str(len(vozes)) + ". " + "; ".join(vozes) + "."
+          L = open(A + "novidades.txt", encoding="utf-8").read().splitlines()
+          corpo = L[1:] if L and L[0].startswith("Versão ") else L
+          open(A + "novidades.txt", "w", encoding="utf-8").write("\n".join(["Versão " + ver, "- " + motivo + ".", linha] + corpo) + "\n")
+          open("notas.txt", "w", encoding="utf-8").write("Aplicativo " + ver + (", motor " + motor if motor else "") + ".\n- " + motivo + ".\n" + linha + "\n")
+          print("\n".join([motivo, linha]))
+          PY_NOV
+          head -4 app/src/main/assets/novidades.txt
 
       - name: Preencher onde o aplicativo procura atualização e treino
         run: |
@@ -377,7 +402,6 @@ jobs:
           APK="VarianteDeVozTTS-v$VER.apk"
           cp app/build/outputs/apk/release/app-release.apk "$APK"
           ls -la "$APK"
-          awk 'NR>1 && /^Versão /{exit} {print}' app/src/main/assets/novidades.txt > notas.txt
           gh release delete "app-v$VER" --yes --cleanup-tag --repo "$REPO" || true
           gh release create "app-v$VER" "$APK" --repo "$REPO" --title "Variante de Voz TTS v$VER" --notes-file notas.txt --latest=false
           echo "BAIXAR O APP: https://github.com/$REPO/releases/download/app-v$VER/$APK" >> "$GITHUB_STEP_SUMMARY"
