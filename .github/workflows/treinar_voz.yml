@@ -171,6 +171,63 @@ jobs:
           PY_EOF
           cat info.txt 2>/dev/null || true
 
+      - name: Conhecer a voz (aguda ou grave)
+        run: |
+          cd dados
+          python - <<'PY_EOF' || echo "perfil=neutro" > perfil.txt
+          import os, wave, random, numpy as np
+          info = {}
+          for l in open("info.txt", encoding="utf-8") if os.path.exists("info.txt") else []:
+              if "=" in l:
+                  k, v = l.rstrip("\r\n").split("=", 1)
+                  info[k.strip()] = v.strip()
+          base, tipo = info.get("base", "padrao"), info.get("tipo", "")
+          f0 = 0.0
+          if base == "auto":
+              arqs = sorted(f for f in os.listdir("wavs") if f.endswith(".wav"))
+              random.seed(1)
+              arqs = random.sample(arqs, min(80, len(arqs)))
+              tons = []
+              for nome in arqs:
+                  try:
+                      with wave.open(os.path.join("wavs", nome)) as w:
+                          taxa = w.getframerate()
+                          a = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768
+                  except Exception:
+                      continue
+                  q = int(taxa * 0.04)
+                  pico = np.max(np.abs(a)) + 1e-9
+                  for k in range(0, len(a) - q, q):
+                      x = a[k:k + q]
+                      if np.sqrt(np.mean(x ** 2)) < 0.1 * pico:
+                          continue
+                      x = x - x.mean()
+                      r = np.correlate(x, x, "full")[q - 1:]
+                      lo, hi = int(taxa / 500), int(taxa / 60)
+                      if hi >= len(r) or r[0] <= 0:
+                          continue
+                      lag = lo + int(np.argmax(r[lo:hi]))
+                      if r[lag] / r[0] > 0.45:
+                          tons.append(taxa / lag)
+              if len(tons) >= 50:
+                  f0 = float(np.median(tons))
+          if base == "feminina":
+              perfil = "aguda"
+          elif base == "masculina":
+              perfil = "grave"
+          elif base == "auto" and f0 > 0:
+              perfil = "aguda" if f0 >= 165 else "grave"
+          else:
+              perfil = "neutro"
+          open("perfil.txt", "w").write(f"perfil={perfil}\ntipo={tipo}\ntom={f0:.0f}\n")
+          msg = (f"Tipo de voz: {tipo or 'não escolhido'}. Voz {perfil}"
+                 + (f" (tom médio {f0:.0f} Hz, medido no áudio)" if f0 > 0 else "") + ".")
+          print(msg)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(msg + "\n")
+          PY_EOF
+          cat perfil.txt
+
       - name: Limpeza com IA (só quando o Paulão Clone pede)
         run: |
           cd dados
@@ -183,21 +240,31 @@ jobs:
             echo "::warning::Sem ffmpeg nesta máquina. O treino segue com o áudio como veio."
             exit 0
           fi
+          PERFIL=$(grep '^perfil=' perfil.txt 2>/dev/null | cut -d= -f2 || true)
+          TIPO=$(grep '^tipo=' perfil.txt 2>/dev/null | cut -d= -f2 || true)
+          # Corte de grave e régua de "abafado" certos para cada voz. O jeito da 0.19 fica como reserva.
+          GRAVE=60; REGUA=0.003
+          [ "$PERFIL" = "aguda" ] && { GRAVE=90; REGUA=0.003; }
+          [ "$PERFIL" = "grave" ] && { GRAVE=50; REGUA=0.0015; }
+          [ "$TIPO" = "Criança" ] && GRAVE=100
+          [ "$TIPO" = "Idoso" ] && { [ "$PERFIL" = "grave" ] && GRAVE=45; REGUA=$(python -c "print($REGUA*0.7)"); }
           # Modelo de IA de redução de ruído (RNNoise), feito para voz falada.
           curl -sL --fail -o rnn.rnnn "https://raw.githubusercontent.com/GregorR/rnnoise-models/master/somnolent-hogwash-2018-09-01/sh.rnnn" || rm -f rnn.rnnn
           if [ -s rnn.rnnn ] && ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=f=300:d=1" -af "arnndn=m=rnn.rnnn" -f null - ; then
-            FILTRO="highpass=f=60,arnndn=m=rnn.rnnn:mix=0.9"
-            echo "Limpeza com IA: RNNoise."
+            IA="arnndn=m=rnn.rnnn:mix=0.9"; NOME_IA="RNNoise"
           else
-            FILTRO="highpass=f=60,afftdn=nf=-25"
-            echo "::warning::O modelo de IA não baixou; usando a limpeza comum do ffmpeg."
+            IA="afftdn=nf=-25"; NOME_IA="limpeza comum do ffmpeg (o modelo de IA não baixou)"
           fi
-          mkdir -p limpos
-          export FILTRO
-          ls wavs | grep '\.wav$' | xargs -P 4 -I{} sh -c 'ffmpeg -hide_banner -loglevel error -y -i "wavs/{}" -af "$FILTRO" -ar 22050 -ac 1 -c:a pcm_s16le "limpos/{}" || cp "wavs/{}" "limpos/{}"'
-          python - <<'PY_EOF' || echo "::warning::A limpeza com IA falhou no meio; o treino segue com o áudio como ficou."
-          import os, wave, numpy as np
-          ruins_estouro = ruins_abafado = bons = 0
+          limpar() {
+            rm -rf limpos; mkdir -p limpos
+            ls wavs | grep '\.wav$' | FILTRO="highpass=f=$1,$IA" xargs -P 4 -I{} sh -c 'ffmpeg -hide_banner -loglevel error -y -i "wavs/{}" -af "$FILTRO" -ar 22050 -ac 1 -c:a pcm_s16le "limpos/{}" || cp "wavs/{}" "limpos/{}"'
+            python "$GITHUB_WORKSPACE/avaliar_limpeza.py" "$2" "$3"
+          }
+          cat > "$GITHUB_WORKSPACE/avaliar_limpeza.py" <<'PY_EOF'
+          import os, sys, wave, numpy as np
+          regua, aplicar = float(sys.argv[1]), sys.argv[2] == "aplicar"
+          fora, bons, total = [], 0, 0
+          novos = {}
           for nome in sorted(os.listdir("limpos")):
               orig, novo = os.path.join("wavs", nome), os.path.join("limpos", nome)
               try:
@@ -210,30 +277,45 @@ jobs:
                   continue
               if len(b) < taxa // 4:
                   continue
-              # Som estourado no áudio original: o pedaço sai do treino.
+              total += 1
               if np.mean(np.abs(a) >= 0.99) > 0.002:
-                  os.remove(orig); ruins_estouro += 1; continue
-              # Som abafado: quase nada de agudo (acima de 3 mil hertz) na fala.
+                  fora.append((nome, "estourado")); continue
               esp = np.abs(np.fft.rfft(b * np.hanning(len(b)))) ** 2
               freq = np.fft.rfftfreq(len(b), 1.0 / taxa)
-              total = esp[freq > 80].sum() + 1e-12
-              if esp[freq > 3000].sum() / total < 0.003:
-                  os.remove(orig); ruins_abafado += 1; continue
-              # Volume igual em todos os pedaços (-20 dB), sem passar do limite.
+              if esp[freq > 3000].sum() / (esp[freq > 80].sum() + 1e-12) < regua:
+                  fora.append((nome, "abafado")); continue
               rms = float(np.sqrt(np.mean(b ** 2))) + 1e-9
               g = min(0.1 / rms, 0.95 / (float(np.max(np.abs(b))) + 1e-9), 8.0)
-              c = np.clip(b * g, -1, 1)
+              novos[orig] = (taxa, np.clip(b * g, -1, 1))
+              bons += 1
+          pct = 100.0 * len(fora) / max(1, total)
+          est = sum(1 for _, m in fora if m == "estourado")
+          print(f"{bons} pedaços bons, {est} estourados, {len(fora) - est} abafados ({pct:.0f}% de fora)")
+          if not aplicar and pct > 15:
+              sys.exit(3)
+          for orig, (taxa, c) in novos.items():
               with wave.open(orig, "wb") as w:
                   w.setnchannels(1); w.setsampwidth(2); w.setframerate(taxa)
                   w.writeframes((c * 32767).astype(np.int16).tobytes())
-              bons += 1
-          msg = (f"Limpeza com IA: {bons} pedaços limpos e com o volume igualado, "
-                 f"{ruins_estouro} estourados e {ruins_abafado} abafados deixados de fora.")
-          print(msg)
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
-              f.write(msg + "\n")
+          for nome, _ in fora:
+              os.remove(os.path.join("wavs", nome))
+          open("resultado_limpeza.txt", "w").write(f"{bons} pedaços limpos, {est} estourados e {len(fora) - est} abafados deixados de fora")
           PY_EOF
-          rm -rf limpos rnn.rnnn
+          if [ "$PERFIL" != "neutro" ] && limpar "$GRAVE" "$REGUA" conferir; then
+            RES="Limpeza com IA ($NOME_IA) certa para a voz $PERFIL${TIPO:+ ($TIPO)}: $(cat resultado_limpeza.txt)."
+          elif limpar 60 0.003 conferir; then
+            if [ "$PERFIL" = "neutro" ]; then
+              RES="Limpeza com IA ($NOME_IA), jeito de sempre: $(cat resultado_limpeza.txt)."
+            else
+              RES="Limpeza da voz $PERFIL deixaria pedaços demais de fora; voltou sozinha ao jeito da 0.19 ($NOME_IA): $(cat resultado_limpeza.txt)."
+            fi
+          else
+            RES="Limpeza com IA deixaria mais de 15% dos pedaços de fora; o treino usou o áudio como veio, sem perder nada."
+          fi
+          echo "$RES" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "$RES" > limpeza.txt
+          gh release upload "treino-$VOZ-progresso" limpeza.txt --clobber || true
+          rm -rf limpos rnn.rnnn resultado_limpeza.txt
 
       - name: Escrever o texto dos pedaços de áudio importado (transcrição)
         run: |
@@ -394,10 +476,10 @@ jobs:
             curl -L --fail -o ponto/base.ckpt "https://huggingface.co/datasets/rhasspy/piper-checkpoints/resolve/main/$ARQ_URL"
             BASE_NOME="Faber (voz base de sempre)"
             # Voz nova começa de uma voz parecida com o tipo escolhido no Paulão Clone.
-            TIPO_BASE=$(grep '^base=' dados/info.txt 2>/dev/null | cut -d= -f2 | tr -d '\r' || true)
-            DOADORA=""
-            [ "$TIPO_BASE" = "feminina" ] && DOADORA="muse-caderno-polido"
-            [ "$TIPO_BASE" = "masculina" ] && DOADORA="muse-tronco-honesto"
+            PERFIL=$(grep '^perfil=' dados/perfil.txt 2>/dev/null | cut -d= -f2 || true)
+            DOADORA=""; TIPO_BASE=""
+            [ "$PERFIL" = "aguda" ] && { DOADORA="muse-caderno-polido"; TIPO_BASE="feminina"; }
+            [ "$PERFIL" = "grave" ] && { DOADORA="muse-tronco-honesto"; TIPO_BASE="masculina"; }
             if [ -n "$DOADORA" ] && [ "$DOADORA" != "$VOZ" ]; then
               mkdir -p doadora
               if gh release download "treino-$DOADORA-progresso" -p "progresso.ckpt" -D doadora 2>/dev/null \
