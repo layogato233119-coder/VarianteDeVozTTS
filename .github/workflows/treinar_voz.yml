@@ -171,6 +171,70 @@ jobs:
           PY_EOF
           cat info.txt 2>/dev/null || true
 
+      - name: Limpeza com IA (só quando o Paulão Clone pede)
+        run: |
+          cd dados
+          if ! grep -q '^limpeza_ia=sim' info.txt 2>/dev/null; then
+            echo "Limpeza com IA: não pedida neste pacote."
+            exit 0
+          fi
+          command -v ffmpeg >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg; } || true
+          if ! command -v ffmpeg >/dev/null; then
+            echo "::warning::Sem ffmpeg nesta máquina. O treino segue com o áudio como veio."
+            exit 0
+          fi
+          # Modelo de IA de redução de ruído (RNNoise), feito para voz falada.
+          curl -sL --fail -o rnn.rnnn "https://raw.githubusercontent.com/GregorR/rnnoise-models/master/somnolent-hogwash-2018-09-01/sh.rnnn" || rm -f rnn.rnnn
+          if [ -s rnn.rnnn ] && ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=f=300:d=1" -af "arnndn=m=rnn.rnnn" -f null - ; then
+            FILTRO="highpass=f=60,arnndn=m=rnn.rnnn:mix=0.9"
+            echo "Limpeza com IA: RNNoise."
+          else
+            FILTRO="highpass=f=60,afftdn=nf=-25"
+            echo "::warning::O modelo de IA não baixou; usando a limpeza comum do ffmpeg."
+          fi
+          mkdir -p limpos
+          export FILTRO
+          ls wavs | grep '\.wav$' | xargs -P 4 -I{} sh -c 'ffmpeg -hide_banner -loglevel error -y -i "wavs/{}" -af "$FILTRO" -ar 22050 -ac 1 -c:a pcm_s16le "limpos/{}" || cp "wavs/{}" "limpos/{}"'
+          python - <<'PY_EOF' || echo "::warning::A limpeza com IA falhou no meio; o treino segue com o áudio como ficou."
+          import os, wave, numpy as np
+          ruins_estouro = ruins_abafado = bons = 0
+          for nome in sorted(os.listdir("limpos")):
+              orig, novo = os.path.join("wavs", nome), os.path.join("limpos", nome)
+              try:
+                  with wave.open(orig) as w:
+                      a = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768
+                  with wave.open(novo) as w:
+                      taxa = w.getframerate()
+                      b = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768
+              except Exception:
+                  continue
+              if len(b) < taxa // 4:
+                  continue
+              # Som estourado no áudio original: o pedaço sai do treino.
+              if np.mean(np.abs(a) >= 0.99) > 0.002:
+                  os.remove(orig); ruins_estouro += 1; continue
+              # Som abafado: quase nada de agudo (acima de 3 mil hertz) na fala.
+              esp = np.abs(np.fft.rfft(b * np.hanning(len(b)))) ** 2
+              freq = np.fft.rfftfreq(len(b), 1.0 / taxa)
+              total = esp[freq > 80].sum() + 1e-12
+              if esp[freq > 3000].sum() / total < 0.003:
+                  os.remove(orig); ruins_abafado += 1; continue
+              # Volume igual em todos os pedaços (-20 dB), sem passar do limite.
+              rms = float(np.sqrt(np.mean(b ** 2))) + 1e-9
+              g = min(0.1 / rms, 0.95 / (float(np.max(np.abs(b))) + 1e-9), 8.0)
+              c = np.clip(b * g, -1, 1)
+              with wave.open(orig, "wb") as w:
+                  w.setnchannels(1); w.setsampwidth(2); w.setframerate(taxa)
+                  w.writeframes((c * 32767).astype(np.int16).tobytes())
+              bons += 1
+          msg = (f"Limpeza com IA: {bons} pedaços limpos e com o volume igualado, "
+                 f"{ruins_estouro} estourados e {ruins_abafado} abafados deixados de fora.")
+          print(msg)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(msg + "\n")
+          PY_EOF
+          rm -rf limpos rnn.rnnn
+
       - name: Escrever o texto dos pedaços de áudio importado (transcrição)
         run: |
           set -e
@@ -242,6 +306,14 @@ jobs:
       - name: Preparar as frases (fonemas)
         run: |
           set -e
+          # Só entram frases que ainda têm áudio (a limpeza com IA pode ter deixado alguns pedaços de fora).
+          python - <<'PY_EOF'
+          import os
+          ls = [l for l in open("dados/metadata.csv", encoding="utf-8") if l.strip()]
+          ok = [l for l in ls if os.path.exists(os.path.join("dados/wavs", l.split("|", 1)[0] + ".wav"))]
+          open("dados/metadata.csv", "w", encoding="utf-8").write("".join(ok))
+          print(f"Frases com áudio: {len(ok)} de {len(ls)}")
+          PY_EOF
           python -m piper_train.preprocess \
             --language pt-br \
             --input-dir dados \
@@ -314,12 +386,41 @@ jobs:
             echo "::error::Todos os arquivos de progresso da voz $VOZ estão estragados. Repetir não adianta. A voz da última rodada continua na versão voz-$VOZ e pode ser usada no motor."
             exit 1
           else
-            echo "Primeira rodada: começando da voz Faber."
+            echo "Primeira rodada."
             ARQ=$(curl -sL "https://huggingface.co/api/datasets/rhasspy/piper-checkpoints/tree/main/pt/pt_BR/faber/medium" \
               | python -c "import sys,json; print([f['path'] for f in json.load(sys.stdin) if f['path'].endswith('.ckpt')][0])")
             echo "Arquivo base: $ARQ"
             ARQ_URL=$(python -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$ARQ")
             curl -L --fail -o ponto/base.ckpt "https://huggingface.co/datasets/rhasspy/piper-checkpoints/resolve/main/$ARQ_URL"
+            BASE_NOME="Faber (voz base de sempre)"
+            # Voz nova começa de uma voz parecida com o tipo escolhido no Paulão Clone.
+            TIPO_BASE=$(grep '^base=' dados/info.txt 2>/dev/null | cut -d= -f2 | tr -d '\r' || true)
+            DOADORA=""
+            [ "$TIPO_BASE" = "feminina" ] && DOADORA="muse-caderno-polido"
+            [ "$TIPO_BASE" = "masculina" ] && DOADORA="muse-tronco-honesto"
+            if [ -n "$DOADORA" ] && [ "$DOADORA" != "$VOZ" ]; then
+              mkdir -p doadora
+              if gh release download "treino-$DOADORA-progresso" -p "progresso.ckpt" -D doadora 2>/dev/null \
+                 && python "$GITHUB_WORKSPACE/conferir_ckpt.py" doadora/progresso.ckpt \
+                 && python - doadora/progresso.ckpt ponto/base.ckpt <<'PY_EOF'
+          import sys, torch
+          a = torch.load(sys.argv[1], map_location="cpu")["state_dict"]
+          b = torch.load(sys.argv[2], map_location="cpu")["state_dict"]
+          iguais = sum(1 for k, v in b.items() if k in a and a[k].shape == v.shape)
+          print(f"A voz {sys.argv[1]} combina com o modelo: {iguais} de {len(b)} pesos")
+          sys.exit(0 if iguais >= len(b) * 0.95 else 1)
+          PY_EOF
+              then
+                mv doadora/progresso.ckpt ponto/base.ckpt
+                BASE_NOME="$DOADORA (voz $TIPO_BASE parecida)"
+              else
+                echo "::warning::A voz $DOADORA não está disponível ou não combina. Começando da Faber."
+              fi
+              rm -rf doadora
+            fi
+            echo "Ponto de partida da voz nova: $BASE_NOME" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "$BASE_NOME" > base_usada.txt
+            gh release upload "treino-$VOZ-progresso" base_usada.txt --clobber || true
           fi
           ls -la ponto
 
@@ -332,7 +433,7 @@ jobs:
           else
             PARTIDA=""
             export PIPER_INIT=ponto/base.ckpt
-            echo "Começando da voz Faber."
+            echo "Começando da voz base: $(cat base_usada.txt 2>/dev/null || echo Faber)."
           fi
           # Salva o progresso no meio da rodada, a cada 25 minutos, com o nome progresso_meio.ckpt.
           # Só envia arquivo conferido, e nunca mexe no progresso.ckpt. Antes de seguir para os
