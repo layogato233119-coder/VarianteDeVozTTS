@@ -1,0 +1,64 @@
+name: Polir uma voz pronta
+
+on:
+  workflow_dispatch:
+    inputs:
+      voz:
+        description: "Nome da voz que já terminou o treino (por exemplo: muse tronco honesto)"
+        required: true
+      rodadas:
+        description: "Quantas rodadas de polimento"
+        required: true
+        default: "15"
+        type: choice
+        options: ["5", "10", "15", "20", "30"]
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  polir:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PEDIDA: ${{ github.event.inputs.voz }}
+      MAIS: ${{ github.event.inputs.rodadas }}
+    steps:
+      - name: Achar a voz e começar o polimento
+        run: |
+          set -e
+          # transforma "Muse Tronco Honesto" em palavras: muse tronco honesto
+          PALAVRAS=$(python3 -c "import unicodedata,os,re;t=unicodedata.normalize('NFD',os.environ['PEDIDA']).encode('ascii','ignore').decode().lower();print(' '.join(re.findall(r'[a-z0-9]+',t)))")
+          echo "Procurando a voz: $PALAVRAS"
+          TAGS=$(gh release list --limit 300 --json tagName -q '.[].tagName' | grep '^treino-.*-progresso$' | sed 's/^treino-//; s/-progresso$//')
+          ACHADAS=""
+          for V in $TAGS; do
+            OK=1
+            for P in $PALAVRAS; do echo "$V" | tr '-' ' ' | grep -qw "$P" || OK=0; done
+            [ $OK = 1 ] && ACHADAS="$ACHADAS $V"
+          done
+          N=$(echo $ACHADAS | wc -w)
+          if [ "$N" -ne 1 ]; then
+            echo "::error::Achei $N vozes com esse nome:${ACHADAS:- nenhuma}. Escreva o nome como aparece em Meus treinos."
+            echo "Vozes que existem:"; echo "$TAGS"
+            exit 1
+          fi
+          VOZ=$(echo $ACHADAS)
+          echo "Voz: $VOZ"
+          mkdir -p e
+          gh release download "treino-$VOZ-progresso" -p estado.txt -D e
+          read V PACOTE RODADA TOTAL TENTATIVA SIT < e/estado.txt
+          echo "Situação: rodada $RODADA de $TOTAL ($SIT)"
+          if [ "$SIT" != "concluido" ]; then
+            echo "::error::A voz $VOZ ainda está treinando (rodada $RODADA de $TOTAL). O polimento é para voz que já terminou."
+            exit 1
+          fi
+          NOVO=$((RODADA + MAIS)); [ $NOVO -gt 60 ] && NOVO=60
+          if [ $NOVO -le $RODADA ]; then echo "::error::A voz já está no máximo de 60 rodadas."; exit 1; fi
+          echo "$NOVO" > alvo.txt
+          gh release upload "treino-$VOZ-progresso" alvo.txt --clobber
+          gh workflow run treinar_voz.yml -f voz="$VOZ" -f pacote="$PACOTE" -f rodada=$((RODADA + 1)) -f total=$NOVO -f tentativa=1
+          echo "Polimento da voz $VOZ começou: rodadas $((RODADA + 1)) a $NOVO." | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Em cada rodada: Limpeza com IA, conferência dos pedaços e guardião da qualidade (só publica se não piorar)." | tee -a "$GITHUB_STEP_SUMMARY"
