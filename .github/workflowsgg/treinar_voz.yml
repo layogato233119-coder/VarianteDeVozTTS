@@ -1,0 +1,900 @@
+name: Treinar voz
+
+# Treino genérico, para qualquer voz. O Paulão Clone começa este treino sozinho,
+# pelo botão "Enviar para treinar". Também dá para rodar à mão: aba Actions,
+# "Treinar voz", Run workflow, com o nome da voz e o nome do pacote.
+# Cada rodada treina por cerca de 4 horas e meia, salva o progresso e começa a próxima.
+# A cada rodada sai um áudio de teste e o modelo na versão "voz-<nome da voz>".
+# Quando a última rodada termina, a compilação do motor Variante começa sozinha.
+# Proteção do progresso: cada arquivo de progresso é conferido antes de ser enviado e depois de
+# baixado. Ficam as 3 últimas rodadas: progresso.ckpt, progresso_anterior.ckpt e
+# progresso_anterior2.ckpt, mais progresso_meio.ckpt (meio da rodada). A rodada começa pela mais nova
+# que estiver inteira, então um envio cortado nunca mais estraga o treino.
+# Se a máquina do GitHub cair no meio, o vigia_treinos.yml recomeça a rodada sozinho, do meio dela.
+
+on:
+  workflow_dispatch:
+    inputs:
+      voz:
+        description: "Nome da voz, só letras minúsculas e números (exemplo: nando)"
+        required: true
+      pacote:
+        description: "Nome do pacote de treino na versão treino-<voz> (exemplo: Treino_nando_v2.zip)"
+        required: true
+      rodada:
+        description: "Número desta rodada (deixe 1 na primeira vez)"
+        default: "1"
+      total:
+        description: "Quantas rodadas ao todo"
+        default: "8"
+      tentativa:
+        description: "Tentativa desta rodada (o próprio treino repete sozinho se der erro)"
+        default: "1"
+
+run-name: "Treinar a voz ${{ github.event.inputs.voz }}, rodada ${{ github.event.inputs.rodada }} de ${{ github.event.inputs.total }}${{ github.event.inputs.tentativa != '1' && format(', tentativa {0}', github.event.inputs.tentativa) || '' }}"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: treino-${{ github.event.inputs.voz }}
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  RODADA: ${{ github.event.inputs.rodada }}
+  TOTAL: ${{ github.event.inputs.total }}
+  VOZ: ${{ github.event.inputs.voz }}
+  PACOTE: ${{ github.event.inputs.pacote }}
+  TENTATIVA: ${{ github.event.inputs.tentativa || '1' }}
+  OMP_NUM_THREADS: "4"
+  MKL_NUM_THREADS: "4"
+  # Menos memória presa pelo Python durante horas de treino (as quedas da máquina perto de 1 hora e 15 minutos).
+  MALLOC_ARENA_MAX: "2"
+  MALLOC_TRIM_THRESHOLD_: "131072"
+
+jobs:
+  treinar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Liberar espaço no disco e aumentar a memória
+        run: |
+          echo "INICIO=$(date +%s)" >> $GITHUB_ENV
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+          # Memória extra (swap), para o treino não derrubar a máquina quando falta memória.
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile || true
+          if sudo fallocate -l 12G /mnt/swapfile 2>/dev/null || sudo fallocate -l 12G /swapfile_treino; then
+            ARQ=/mnt/swapfile; [ -f /mnt/swapfile ] || ARQ=/swapfile_treino
+            sudo chmod 600 $ARQ && sudo mkswap $ARQ && sudo swapon $ARQ || true
+          fi
+          free -h
+
+      - name: Anotar que esta rodada começou (o vigia usa isto)
+        run: |
+          gh release view "treino-$VOZ-progresso" >/dev/null 2>&1 || \
+            gh release create "treino-$VOZ-progresso" --title "Progresso do treino $VOZ" --notes "Arquivos usados entre as rodadas. Não apague." --prerelease
+          echo "$VOZ $PACOTE $RODADA $TOTAL $TENTATIVA rodando" > estado.txt
+          gh release upload "treino-$VOZ-progresso" estado.txt --clobber || true
+
+      - name: Instalar Python 3.10
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.10'
+
+      - name: Instalar o Piper de treino
+        run: |
+          set -e
+          git clone --depth 1 https://github.com/rhasspy/piper.git piper
+          python -m pip install "pip<24.1" wheel setuptools
+          pip install torch==1.13.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install "numpy<2" "cython>=0.29,<1" "librosa>=0.9.2,<1" \
+            "pytorch-lightning~=1.7.7" "torchmetrics==0.11.4" \
+            "piper-phonemize==1.1.0" "onnxruntime>=1.11" onnx "sherpa-onnx==1.13.8" soundfile six tensorboard
+          pip install "faster-whisper>=1.1.0" || pip install faster-whisper || echo "Transcrição indisponível agora; só faz falta para áudio importado."
+          cd piper/src/python
+          pip install -e . --no-deps
+          bash build_monotonic_align.sh
+          python - <<'PY_EOF'
+          import re
+          p = "piper_train/__main__.py"
+          s = open(p, encoding="utf-8").read()
+          if "PIPER_INIT" not in s:
+              m = re.search(r"^([ \t]+)trainer\.fit\(model\)", s, re.M)
+              ind = m.group(1)
+              bloco = "\n".join(ind + l for l in [
+                  "import os as _os, torch as _torch",
+                  "_ini = _os.environ.get('PIPER_INIT')",
+                  "if _ini:",
+                  "    _sd = _torch.load(_ini, map_location='cpu')['state_dict']",
+                  "    _own = model.state_dict()",
+                  "    _ok = {k: v for k, v in _sd.items() if k in _own and _own[k].shape == v.shape}",
+                  "    print('Pesos da voz base aproveitados:', len(_ok), 'de', len(_own))",
+                  "    if len(_ok) < len(_own) * 0.9:",
+                  "        raise SystemExit('A voz base nao combina com o modelo de treino')",
+                  "    model.load_state_dict(_ok, strict=False)",
+              ]) + "\n"
+              s = s[:m.start()] + bloco + s[m.start():]
+              open(p, "w", encoding="utf-8").write(s)
+          print("Ajuste da voz base pronto")
+          PY_EOF
+          cd ../../..
+          python -c "import piper_train.vits.lightning, piper_train.vits.monotonic_align; print('Piper de treino pronto')"
+
+      - name: Conferir o nome da voz
+        run: |
+          if ! echo "$VOZ" | grep -Eq '^[a-z0-9][a-z0-9-]{0,39}$'; then
+            echo "::error::O nome da voz deve ter só letras minúsculas sem acento, números e hífen. Recebi: $VOZ"
+            exit 1
+          fi
+          echo "Voz: $VOZ. Pacote: $PACOTE. Rodada $RODADA de $TOTAL."
+
+      - name: Baixar o pacote de treino
+        run: |
+          set -e
+          mkdir -p dados && cd dados
+          gh release download "treino-$VOZ" -p "$PACOTE" -O treino.zip
+          unzip -q -o treino.zip
+          rm treino.zip
+          if [ ! -f metadata.csv ] || [ ! -d wavs ]; then
+            touch "$GITHUB_WORKSPACE/sem_repetir"
+            echo "::error::O pacote $PACOTE não tem o metadata.csv e a pasta wavs. Salve o pacote de novo pelo Paulão Clone."
+            exit 1
+          fi
+          python - <<'PY_EOF'
+          import os, wave
+          linhas = [l for l in open("metadata.csv", encoding="utf-8") if l.strip()]
+          seg, faltando, ruins = 0.0, 0, 0
+          for l in linhas:
+              ident = l.split("|", 1)[0]
+              arq = os.path.join("wavs", ident + ".wav")
+              if not os.path.exists(arq):
+                  faltando += 1
+                  continue
+              try:
+                  with wave.open(arq) as w:
+                      seg += w.getnframes() / float(w.getframerate())
+              except Exception:
+                  ruins += 1
+          msg = (f"Pacote conferido: {len(linhas)} frases, {seg / 60:.0f} minutos de fala, "
+                 f"{faltando} sem áudio, {ruins} áudios com defeito.")
+          print(msg)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(msg + "\n")
+          if len(linhas) - faltando - ruins < 100 or seg < 300:
+              open(os.path.join(os.environ["GITHUB_WORKSPACE"], "sem_repetir"), "w").close()
+              raise SystemExit("Pacote pequeno demais para treinar: precisa de pelo menos 100 frases e 5 minutos de fala.")
+          PY_EOF
+          cat info.txt 2>/dev/null || true
+
+      - name: Conhecer a voz (aguda ou grave)
+        run: |
+          cd dados
+          python - <<'PY_EOF' || echo "perfil=neutro" > perfil.txt
+          import os, wave, random, numpy as np
+          info = {}
+          for l in open("info.txt", encoding="utf-8") if os.path.exists("info.txt") else []:
+              if "=" in l:
+                  k, v = l.rstrip("\r\n").split("=", 1)
+                  info[k.strip()] = v.strip()
+          base, tipo = info.get("base", "padrao"), info.get("tipo", "")
+          if base == "padrao" and int(os.environ.get("RODADA", "0") or 0) > 30:
+              base = "auto"  # polimento de voz pronta: descobre se a voz é aguda ou grave
+          f0 = 0.0
+          if base == "auto":
+              arqs = sorted(f for f in os.listdir("wavs") if f.endswith(".wav"))
+              random.seed(1)
+              arqs = random.sample(arqs, min(80, len(arqs)))
+              tons = []
+              for nome in arqs:
+                  try:
+                      with wave.open(os.path.join("wavs", nome)) as w:
+                          taxa = w.getframerate()
+                          a = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768
+                  except Exception:
+                      continue
+                  q = int(taxa * 0.04)
+                  pico = np.max(np.abs(a)) + 1e-9
+                  for k in range(0, len(a) - q, q):
+                      x = a[k:k + q]
+                      if np.sqrt(np.mean(x ** 2)) < 0.1 * pico:
+                          continue
+                      x = x - x.mean()
+                      r = np.correlate(x, x, "full")[q - 1:]
+                      lo, hi = int(taxa / 500), int(taxa / 60)
+                      if hi >= len(r) or r[0] <= 0:
+                          continue
+                      lag = lo + int(np.argmax(r[lo:hi]))
+                      if r[lag] / r[0] > 0.45:
+                          tons.append(taxa / lag)
+              if len(tons) >= 50:
+                  f0 = float(np.median(tons))
+          if base == "feminina":
+              perfil = "aguda"
+          elif base == "masculina":
+              perfil = "grave"
+          elif base == "auto" and f0 > 0:
+              perfil = "aguda" if f0 >= 165 else "grave"
+          else:
+              perfil = "neutro"
+          open("perfil.txt", "w").write(f"perfil={perfil}\ntipo={tipo}\ntom={f0:.0f}\n")
+          msg = (f"Tipo de voz: {tipo or 'não escolhido'}. Voz {perfil}"
+                 + (f" (tom médio {f0:.0f} Hz, medido no áudio)" if f0 > 0 else "") + ".")
+          print(msg)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(msg + "\n")
+          PY_EOF
+          cat perfil.txt
+
+      - name: Limpeza com IA (só quando o Paulão Clone pede)
+        run: |
+          cd dados
+          if ! grep -q '^limpeza_ia=sim' info.txt 2>/dev/null && [ "${RODADA:-0}" -le 30 ]; then
+            echo "Limpeza com IA: não pedida neste pacote."
+            exit 0
+          fi
+          [ "${RODADA:-0}" -gt 30 ] && echo "Polimento (rodada $RODADA): Limpeza com IA ligada para esta voz pronta."
+          command -v ffmpeg >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg; } || true
+          if ! command -v ffmpeg >/dev/null; then
+            echo "::warning::Sem ffmpeg nesta máquina. O treino segue com o áudio como veio."
+            exit 0
+          fi
+          PERFIL=$(grep '^perfil=' perfil.txt 2>/dev/null | cut -d= -f2 || true)
+          TIPO=$(grep '^tipo=' perfil.txt 2>/dev/null | cut -d= -f2 || true)
+          # Corte de grave e régua de "abafado" certos para cada voz. O jeito da 0.19 fica como reserva.
+          GRAVE=60; REGUA=0.003
+          [ "$PERFIL" = "aguda" ] && { GRAVE=90; REGUA=0.003; }
+          [ "$PERFIL" = "grave" ] && { GRAVE=50; REGUA=0.0015; }
+          [ "$TIPO" = "Criança" ] && GRAVE=100
+          [ "$TIPO" = "Idoso" ] && { [ "$PERFIL" = "grave" ] && GRAVE=45; REGUA=$(python -c "print($REGUA*0.7)"); }
+          # Modelo de IA de redução de ruído (RNNoise), feito para voz falada.
+          curl -sL --fail -o rnn.rnnn "https://raw.githubusercontent.com/GregorR/rnnoise-models/master/somnolent-hogwash-2018-09-01/sh.rnnn" || rm -f rnn.rnnn
+          if [ -s rnn.rnnn ] && ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=f=300:d=1" -af "arnndn=m=rnn.rnnn" -f null - ; then
+            IA="arnndn=m=rnn.rnnn:mix=0.9"; NOME_IA="RNNoise"
+          else
+            IA="afftdn=nf=-25"; NOME_IA="limpeza comum do ffmpeg (o modelo de IA não baixou)"
+          fi
+          limpar() {
+            rm -rf limpos; mkdir -p limpos
+            ls wavs | grep '\.wav$' | FILTRO="highpass=f=$1,$IA" xargs -P 4 -I{} sh -c 'ffmpeg -hide_banner -loglevel error -y -i "wavs/{}" -af "$FILTRO" -ar 22050 -ac 1 -c:a pcm_s16le "limpos/{}" || cp "wavs/{}" "limpos/{}"'
+            python "$GITHUB_WORKSPACE/avaliar_limpeza.py" "$2" "$3"
+          }
+          cat > "$GITHUB_WORKSPACE/avaliar_limpeza.py" <<'PY_EOF'
+          import os, sys, wave, numpy as np
+          regua, aplicar = float(sys.argv[1]), sys.argv[2] == "aplicar"
+          fora, bons, total, mantidos = [], 0, 0, 0
+          novos = {}
+          for nome in sorted(os.listdir("limpos")):
+              orig, novo = os.path.join("wavs", nome), os.path.join("limpos", nome)
+              try:
+                  with wave.open(orig) as w:
+                      a = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768
+                  with wave.open(novo) as w:
+                      taxa = w.getframerate()
+                      b = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768
+              except Exception:
+                  continue
+              if len(b) < taxa // 4:
+                  continue
+              total += 1
+              if np.mean(np.abs(a) >= 0.99) > 0.002:
+                  fora.append((nome, "estourado")); continue
+              def agudos(x, tx):
+                  e = np.abs(np.fft.rfft(x * np.hanning(len(x)))) ** 2
+                  f = np.fft.rfftfreq(len(x), 1.0 / tx)
+                  return e[f > 3000].sum() / (e[f > 80].sum() + 1e-12)
+              if agudos(b, taxa) < regua:
+                  with wave.open(orig) as w:
+                      taxa_o = w.getframerate()
+                  if len(a) >= taxa_o // 4 and agudos(a, taxa_o) >= regua:
+                      # O pedaço era bom; quem abafou foi a limpeza. Fica o pedaço como veio, sem perder a frase.
+                      mantidos += 1; bons += 1
+                      continue
+                  fora.append((nome, "abafado")); continue
+              rms = float(np.sqrt(np.mean(b ** 2))) + 1e-9
+              g = min(0.1 / rms, 0.95 / (float(np.max(np.abs(b))) + 1e-9), 8.0)
+              novos[orig] = (taxa, np.clip(b * g, -1, 1))
+              bons += 1
+          pct = 100.0 * len(fora) / max(1, total)
+          est = sum(1 for _, m in fora if m == "estourado")
+          print(f"{bons} pedaços bons ({mantidos} sem limpeza, porque a limpeza os abafava), {est} estourados, {len(fora) - est} abafados ({pct:.0f}% de fora)")
+          if not aplicar and pct > 15:
+              sys.exit(3)
+          for orig, (taxa, c) in novos.items():
+              with wave.open(orig, "wb") as w:
+                  w.setnchannels(1); w.setsampwidth(2); w.setframerate(taxa)
+                  w.writeframes((c * 32767).astype(np.int16).tobytes())
+          for nome, _ in fora:
+              os.remove(os.path.join("wavs", nome))
+          extra = f" ({mantidos} ficaram como vieram, porque a limpeza os abafava)" if mantidos else ""
+          open("resultado_limpeza.txt", "w").write(f"{bons} pedaços bons{extra}, {est} estourados e {len(fora) - est} abafados deixados de fora")
+          PY_EOF
+          if [ "$PERFIL" != "neutro" ] && limpar "$GRAVE" "$REGUA" conferir; then
+            RES="Limpeza com IA ($NOME_IA) certa para a voz $PERFIL${TIPO:+ ($TIPO)}: $(cat resultado_limpeza.txt)."
+          elif limpar 60 0.003 conferir; then
+            if [ "$PERFIL" = "neutro" ]; then
+              RES="Limpeza com IA ($NOME_IA), jeito de sempre: $(cat resultado_limpeza.txt)."
+            else
+              RES="Limpeza da voz $PERFIL deixaria pedaços demais de fora; voltou sozinha ao jeito da 0.19 ($NOME_IA): $(cat resultado_limpeza.txt)."
+            fi
+          else
+            RES="Limpeza com IA deixaria mais de 15% dos pedaços de fora; o treino usou o áudio como veio, sem perder nada."
+          fi
+          echo "$RES" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "$RES" > limpeza.txt
+          gh release upload "treino-$VOZ-progresso" limpeza.txt --clobber || true
+          rm -rf limpos rnn.rnnn resultado_limpeza.txt
+
+      - name: Escrever o texto dos pedaços de áudio importado (transcrição)
+        run: |
+          set -e
+          cd dados
+          VAZIAS=$(awk -F'|' 'NF<2 || $2==""' metadata.csv | wc -l)
+          echo "Pedaços sem texto: $VAZIAS"
+          if [ "$VAZIAS" -eq 0 ]; then
+            echo "Todas as frases já têm texto."
+            exit 0
+          fi
+          if gh release download "treino-$VOZ-progresso" -p "metadata_transcrito.csv" -O metadata_transcrito.csv 2>/dev/null; then
+            echo "Usando a transcrição feita na primeira rodada."
+            cp metadata_transcrito.csv metadata.csv
+            exit 0
+          fi
+          cat > transcrever.py <<'PY_EOF'
+          import os, sys, time
+          from faster_whisper import WhisperModel
+          linhas = [l.rstrip("\n") for l in open("metadata.csv", encoding="utf-8") if l.strip()]
+          modelo = WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=4)
+          saida, feitos, jogados, inicio = [], 0, 0, time.time()
+          for i, l in enumerate(linhas):
+              partes = l.split("|", 1)
+              ident = partes[0]
+              texto = partes[1].strip() if len(partes) > 1 else ""
+              if not texto:
+                  arq = os.path.join("wavs", ident + ".wav")
+                  if not os.path.exists(arq):
+                      jogados += 1
+                      continue
+                  segs, _ = modelo.transcribe(arq, language="pt", beam_size=5, vad_filter=False,
+                                              condition_on_previous_text=False,
+                                              initial_prompt="Texto em português do Brasil, com acentos e pontuação corretos.")
+                  segs = list(segs)
+                  duvidoso = any(s.avg_logprob < -1.0 or s.no_speech_prob > 0.6 or s.compression_ratio > 2.4
+                                 for s in segs)
+                  texto = " ".join(s.text.strip() for s in segs).strip().replace("|", ",")
+                  feitos += 1
+                  if duvidoso:
+                      jogados += 1
+                      continue
+              if len(texto) < 3:
+                  jogados += 1
+                  continue
+              saida.append(ident + "|" + texto)
+              if (i + 1) % 50 == 0:
+                  print(f"{i + 1} de {len(linhas)} conferidos, {time.time() - inicio:.0f} s", flush=True)
+          open("metadata.csv", "w", encoding="utf-8").write("\n".join(saida) + "\n")
+          msg = f"Transcritos: {feitos}. Jogados fora (sem texto ou transcrição duvidosa): {jogados}. Frases para o treino: {len(saida)}"
+          print(msg)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(msg + "\n")
+          if len(saida) < 100:
+              open(os.path.join(os.environ["GITHUB_WORKSPACE"], "sem_repetir"), "w").close()
+              raise SystemExit("Sobraram poucas frases com texto confiável. Use um áudio mais limpo ou mais longo.")
+          PY_EOF
+          python transcrever.py
+          cp metadata.csv metadata_transcrito.csv
+          gh release view "treino-$VOZ-progresso" >/dev/null 2>&1 || \
+            gh release create "treino-$VOZ-progresso" --title "Progresso do treino $VOZ" --notes "Arquivos usados entre as rodadas. Não apague." --prerelease
+          gh release upload "treino-$VOZ-progresso" metadata_transcrito.csv --clobber
+          echo "rápida (small), feita em $(TZ=America/Sao_Paulo date '+%d/%m às %H:%M')" > transcricao.txt
+          gh release upload "treino-$VOZ-progresso" transcricao.txt --clobber || true
+          # Para a voz nova não esperar: esta rodada usa a transcrição rápida, e a transcrição precisa
+          # (IA grande, em várias máquinas ao mesmo tempo) começa agora. As próximas rodadas usam o texto preciso.
+          gh workflow run transcrever_voz.yml -f voz="$VOZ" -f mais_rodadas=0 || echo "::warning::Falta o transcrever_voz.yml no repositório."
+          echo "Transcrição precisa pedida para as próximas rodadas." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Preparar as frases (fonemas)
+        run: |
+          set -e
+          # Só entram frases que ainda têm áudio (a limpeza com IA pode ter deixado alguns pedaços de fora).
+          python - <<'PY_EOF'
+          import os
+          ls = [l for l in open("dados/metadata.csv", encoding="utf-8") if l.strip()]
+          ok = [l for l in ls if os.path.exists(os.path.join("dados/wavs", l.split("|", 1)[0] + ".wav"))]
+          open("dados/metadata.csv", "w", encoding="utf-8").write("".join(ok))
+          print(f"Frases com áudio: {len(ok)} de {len(ls)}")
+          PY_EOF
+          # Conferência dos pedaços: texto que não combina com o tamanho do áudio é transcrição errada.
+          python - <<'PY_EOF' || echo "Conferência dos pedaços: falhou; o treino segue com todos os pedaços." > conferencia.txt
+          import os, wave, statistics
+          ls = [l for l in open("dados/metadata.csv", encoding="utf-8") if l.strip()]
+          med = []
+          for l in ls:
+              p = l.rstrip("\n").split("|")
+              txt = p[-1].strip()
+              try:
+                  with wave.open(os.path.join("dados/wavs", p[0] + ".wav")) as w:
+                      dur = w.getnframes() / float(w.getframerate())
+              except Exception:
+                  dur = 0
+              letras = sum(1 for ch in txt if ch.isalnum())
+              med.append((l, letras, dur, letras / dur if dur > 0.3 else 0))
+          vel = [m[3] for m in med if m[3] > 0]
+          if len(vel) < 20:
+              raise SystemExit(0)
+          mediana = statistics.median(vel)
+          lo, hi = max(5.0, mediana * 0.55), min(30.0, mediana * 1.7)
+          bons = [m for m in med if m[1] >= 3 and lo <= m[3] <= hi]
+          fora = len(med) - len(bons)
+          if fora > len(med) * 0.15:
+              msg = (f"Conferência dos pedaços: {fora} de {len(med)} pareciam com o texto errado, mais que 15%; "
+                     "para não perder voz, o treino usou todos.")
+          else:
+              open("dados/metadata.csv", "w", encoding="utf-8").write("".join(m[0] for m in bons))
+              msg = (f"Conferência dos pedaços: {len(bons)} certos, {fora} com o texto errado deixados de fora "
+                     f"(fala normal desta voz: {mediana:.0f} letras por segundo).")
+          print(msg)
+          open("conferencia.txt", "w", encoding="utf-8").write(msg)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(msg + "\n")
+          PY_EOF
+          python -m piper_train.preprocess \
+            --language pt-br \
+            --input-dir dados \
+            --output-dir treino \
+            --dataset-format ljspeech \
+            --single-speaker \
+            --sample-rate 22050
+          ls -la treino
+
+      - name: Pegar o ponto de partida
+        run: |
+          set -e
+          mkdir -p ponto
+          cat > "$GITHUB_WORKSPACE/conferir_ckpt.py" <<'PY_EOF'
+          import sys, zipfile
+          # Um arquivo de progresso do treino é um zip. Se o envio foi cortado, falta o fim
+          # do zip (o "central directory") e ele não abre. Aqui isso é conferido sem carregar o modelo.
+          arq = sys.argv[1]
+          try:
+              with zipfile.ZipFile(arq) as z:
+                  nomes = z.namelist()
+                  if not any(n.endswith("data.pkl") for n in nomes):
+                      raise ValueError("sem data.pkl")
+              print("inteiro")
+          except Exception as e:
+              print("estragado:", e)
+              sys.exit(1)
+          PY_EOF
+          gh release view "treino-$VOZ-progresso" --json assets \
+            -q '.assets[] | select(.name | endswith(".ckpt")) | "\(.updatedAt) \(.name) \(.size)"' 2>/dev/null \
+            > todos.txt || true
+          # Ordem: o mais novo entre o fim da última rodada e o meio da rodada que caiu;
+          # depois as cópias das duas rodadas anteriores, da mais nova para a mais velha.
+          python - > candidatos.txt <<'PY_EOF'
+          linhas = [l.split() for l in open("todos.txt") if len(l.split()) == 3]
+          principais = sorted([l for l in linhas if l[1] in ("progresso.ckpt", "progresso_meio.ckpt")], key=lambda l: l[0], reverse=True)
+          reserva = [l for n in ("progresso_anterior.ckpt", "progresso_anterior2.ckpt") for l in linhas if l[1] == n]
+          for l in principais + reserva:
+              print(" ".join(l))
+          PY_EOF
+          echo "Arquivos de progresso no GitHub (na ordem em que vão ser tentados):"
+          cat candidatos.txt || true
+          ACHOU=""
+          while read -r QUANDO NOME TAM; do
+            [ -z "$NOME" ] && continue
+            rm -f "ponto/$NOME"
+            if ! gh release download "treino-$VOZ-progresso" -p "$NOME" -D ponto; then
+              echo "Não consegui baixar $NOME."
+              continue
+            fi
+            REAL=$(stat -c %s "ponto/$NOME")
+            if [ "$REAL" != "$TAM" ]; then
+              echo "$NOME veio com $REAL bytes, mas o GitHub diz $TAM. Pulando."
+              rm -f "ponto/$NOME"
+              continue
+            fi
+            if python "$GITHUB_WORKSPACE/conferir_ckpt.py" "ponto/$NOME"; then
+              echo "Usando $NOME, salvo em $QUANDO."
+              [ "$NOME" != "progresso.ckpt" ] && mv "ponto/$NOME" ponto/progresso.ckpt
+              ACHOU=1
+              break
+            fi
+            echo "::warning::O arquivo $NOME está estragado (envio cortado). Tentando o próximo."
+            rm -f "ponto/$NOME"
+          done < candidatos.txt
+          if [ -n "$ACHOU" ]; then
+            echo "Continuando do progresso salvo."
+          elif [ -s candidatos.txt ]; then
+            touch "$GITHUB_WORKSPACE/sem_repetir"
+            echo "::error::Todos os arquivos de progresso da voz $VOZ estão estragados. Repetir não adianta. A voz da última rodada continua na versão voz-$VOZ e pode ser usada no motor."
+            exit 1
+          else
+            echo "Primeira rodada."
+            ARQ=$(curl -sL "https://huggingface.co/api/datasets/rhasspy/piper-checkpoints/tree/main/pt/pt_BR/faber/medium" \
+              | python -c "import sys,json; print([f['path'] for f in json.load(sys.stdin) if f['path'].endswith('.ckpt')][0])")
+            echo "Arquivo base: $ARQ"
+            ARQ_URL=$(python -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$ARQ")
+            curl -L --fail -o ponto/base.ckpt "https://huggingface.co/datasets/rhasspy/piper-checkpoints/resolve/main/$ARQ_URL"
+            BASE_NOME="Faber (voz base de sempre)"
+            # Voz nova começa de uma voz parecida com o tipo escolhido no Paulão Clone.
+            PERFIL=$(grep '^perfil=' dados/perfil.txt 2>/dev/null | cut -d= -f2 || true)
+            DOADORA=""; TIPO_BASE=""
+            [ "$PERFIL" = "aguda" ] && { DOADORA="muse-caderno-polido"; TIPO_BASE="feminina"; }
+            [ "$PERFIL" = "grave" ] && { DOADORA="muse-tronco-honesto"; TIPO_BASE="masculina"; }
+            [ -z "$DOADORA" ] && BASE_NOME="Faber (voz base de sempre; a voz não pareceu nem aguda nem grave: ${PERFIL:-sem medida})"
+            if [ -n "$DOADORA" ] && [ "$DOADORA" != "$VOZ" ]; then
+              MOTIVO_DOA="não achei o progresso dela no GitHub"
+              cat > "$GITHUB_WORKSPACE/combina.py" <<'PY_EOF'
+          import sys, torch
+          a = torch.load(sys.argv[1], map_location="cpu")["state_dict"]
+          b = torch.load(sys.argv[2], map_location="cpu")["state_dict"]
+          gb = [k for k in b if k.startswith("model_g.")] or list(b)
+          iguais = sum(1 for k in gb if k in a and a[k].shape == b[k].shape)
+          print(f"A voz doadora combina com o modelo: {iguais} de {len(gb)} pesos da fala")
+          sys.exit(0 if iguais >= len(gb) * 0.95 else 1)
+          PY_EOF
+              for ARQ_DOA in progresso.ckpt progresso_anterior.ckpt; do
+                rm -rf doadora; mkdir -p doadora
+                if ! gh release download "treino-$DOADORA-progresso" -p "$ARQ_DOA" -D doadora; then
+                  echo "Não baixou $ARQ_DOA da voz $DOADORA."; continue
+                fi
+                if ! python "$GITHUB_WORKSPACE/conferir_ckpt.py" "doadora/$ARQ_DOA"; then
+                  MOTIVO_DOA="o progresso dela estava estragado"; continue
+                fi
+                if python "$GITHUB_WORKSPACE/combina.py" "doadora/$ARQ_DOA" ponto/base.ckpt; then
+                  mv "doadora/$ARQ_DOA" ponto/base.ckpt
+                  BASE_NOME="$DOADORA (voz $TIPO_BASE parecida)"
+                  MOTIVO_DOA=""
+                  break
+                fi
+                MOTIVO_DOA="o modelo dela não combina com o treino"
+              done
+              rm -rf doadora
+              if [ -n "$MOTIVO_DOA" ]; then
+                BASE_NOME="Faber (voz base de sempre; a $DOADORA não foi usada porque $MOTIVO_DOA)"
+                echo "::warning::$BASE_NOME"
+              fi
+            fi
+            echo "Ponto de partida da voz nova: $BASE_NOME" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "$BASE_NOME" > base_usada.txt
+            gh release upload "treino-$VOZ-progresso" base_usada.txt --clobber || true
+          fi
+          ls -la ponto
+
+      - name: Treinar (cerca de 4 horas e meia)
+        shell: bash {0}
+        run: |
+          if [ -f ponto/progresso.ckpt ]; then
+            PARTIDA="--resume_from_checkpoint ponto/progresso.ckpt"
+            echo "Continuando do progresso salvo."
+          else
+            PARTIDA=""
+            export PIPER_INIT=ponto/base.ckpt
+            echo "Começando da voz base: $(cat base_usada.txt 2>/dev/null || echo Faber)."
+          fi
+          # Salva o progresso no meio da rodada, a cada 25 minutos, com o nome progresso_meio.ckpt.
+          # Só envia arquivo conferido, e nunca mexe no progresso.ckpt. Antes de seguir para os
+          # próximos passos, o treino espera o envio em andamento terminar, para nada ser cortado.
+          rm -f /tmp/parar_salvador
+          (
+            while [ ! -f /tmp/parar_salvador ]; do
+              N=0
+              while [ $N -lt 300 ] && [ ! -f /tmp/parar_salvador ]; do sleep 5; N=$((N + 1)); done
+              [ -f /tmp/parar_salvador ] && break
+              ULT=$(find treino/lightning_logs -name "*.ckpt" -mmin +2 2>/dev/null | xargs -r ls -t 2>/dev/null | head -1)
+              if [ -n "$ULT" ] && [ "$ULT" != "$(cat /tmp/ultimo_salvo 2>/dev/null)" ]; then
+                mkdir -p /tmp/meio && cp "$ULT" /tmp/meio/progresso_meio.ckpt
+                if python "$GITHUB_WORKSPACE/conferir_ckpt.py" /tmp/meio/progresso_meio.ckpt \
+                   && gh release upload "treino-$VOZ-progresso" /tmp/meio/progresso_meio.ckpt --clobber; then
+                  echo "$ULT" > /tmp/ultimo_salvo
+                  echo "Progresso salvo no meio da rodada: $ULT"
+                fi
+              fi
+            done
+          ) &
+          SALVADOR=$!
+          # Pula frases compridas demais, que gastam muita memória (se esta versão do Piper aceitar).
+          LIMITE=""
+          python -m piper_train --help 2>/dev/null | grep -q -- "--max-phoneme-ids" && LIMITE="--max-phoneme-ids 400"
+          echo "Limite de frase: ${LIMITE:-nenhum}"
+          # O treino desta rodada cabe no limite da máquina (355 minutos), contando o que já passou
+          # (por exemplo a transcrição da primeira rodada) e uns 45 minutos para salvar e testar no fim.
+          PASSOU=$(( ( $(date +%s) - ${INICIO:-$(date +%s)} ) / 60 ))
+          MINUTOS=$(( 355 - PASSOU - 45 ))
+          [ "$MINUTOS" -gt 265 ] && MINUTOS=265
+          [ "$MINUTOS" -lt 20 ] && MINUTOS=20
+          echo "Já passaram $PASSOU minutos. Treinando por $MINUTOS minutos."
+          timeout -s INT -k 3m ${MINUTOS}m python -m piper_train \
+            --dataset-dir treino \
+            --accelerator cpu \
+            --devices 1 \
+            --batch-size 16 \
+            $LIMITE \
+            --validation-split 0 \
+            --num-test-examples 0 \
+            --max_epochs 100000 \
+            $PARTIDA \
+            --checkpoint-epochs 1 \
+            --precision 32 \
+            --quality medium
+          CODIGO=$?
+          touch /tmp/parar_salvador
+          echo "Esperando o envio do meio da rodada terminar, se houver um."
+          wait $SALVADOR 2>/dev/null || true
+          echo "Código de saída: $CODIGO"
+          if ls treino/lightning_logs/*/checkpoints/*.ckpt >/dev/null 2>&1; then
+            echo "Há voltas completas salvas. Seguindo para salvar o progresso."
+          elif [ "$CODIGO" -ne 0 ] && [ "$CODIGO" -ne 124 ] && [ "$CODIGO" -ne 130 ] && [ "$CODIGO" -ne 137 ]; then
+            echo "O treino parou com erro."
+            exit 1
+          fi
+          echo "Rodada encerrada pelo tempo, como planejado."
+          ls -la treino/lightning_logs/*/checkpoints/ || true
+
+      - name: Salvar o progresso
+        run: |
+          set -e
+          NOVO=$(ls -t treino/lightning_logs/*/checkpoints/*.ckpt 2>/dev/null | head -1 || true)
+          if [ -z "$NOVO" ]; then
+            if [ -f ponto/progresso.ckpt ]; then
+              echo "Nenhuma época completa nesta rodada. Mantendo o progresso anterior."
+              echo "CKPT=ponto/progresso.ckpt" >> $GITHUB_ENV
+              exit 0
+            fi
+            echo "Nenhuma época completa na primeira rodada."
+            exit 1
+          fi
+          echo "Novo progresso: $NOVO"
+          cp "$NOVO" progresso.ckpt
+          python "$GITHUB_WORKSPACE/conferir_ckpt.py" progresso.ckpt
+          gh release view "treino-$VOZ-progresso" >/dev/null 2>&1 || \
+            gh release create "treino-$VOZ-progresso" --title "Progresso do treino $VOZ" --notes "Arquivos usados entre as rodadas. Não apague." --prerelease
+          enviar() {
+            ARQ="$1"
+            for T in 1 2 3; do
+              if gh release upload "treino-$VOZ-progresso" "$ARQ" --clobber; then
+                LA=$(gh release view "treino-$VOZ-progresso" --json assets -q ".assets[] | select(.name == \"$(basename "$ARQ")\") | .size")
+                if [ "$LA" = "$(stat -c %s "$ARQ")" ]; then
+                  echo "$(basename "$ARQ") enviado e conferido: $LA bytes."
+                  return 0
+                fi
+                echo "::warning::$(basename "$ARQ") chegou com tamanho errado ($LA). Enviando de novo."
+              fi
+              sleep 20
+            done
+            return 1
+          }
+          # Guarda as 3 últimas rodadas: progresso.ckpt (esta), progresso_anterior.ckpt (a de antes)
+          # e progresso_anterior2.ckpt (a de antes dela). Se uma estragar, o treino volta para a anterior.
+          LISTA=$(gh api "repos/$GH_REPO/releases/tags/treino-$VOZ-progresso" -q '.assets[] | "\(.id) \(.name)"' 2>/dev/null || true)
+          ID2=$(echo "$LISTA" | awk '$2 == "progresso_anterior2.ckpt" {print $1}' | head -1)
+          ID1=$(echo "$LISTA" | awk '$2 == "progresso_anterior.ckpt" {print $1}' | head -1)
+          if [ -f ponto/progresso.ckpt ] && [ -n "$ID1" ]; then
+            [ -n "$ID2" ] && gh api -X DELETE "repos/$GH_REPO/releases/assets/$ID2" >/dev/null 2>&1 || true
+            gh api -X PATCH "repos/$GH_REPO/releases/assets/$ID1" -f name=progresso_anterior2.ckpt >/dev/null 2>&1 \
+              && echo "Cópia da rodada antes da anterior guardada como progresso_anterior2.ckpt." || true
+          fi
+          if [ -f ponto/progresso.ckpt ]; then
+            cp ponto/progresso.ckpt progresso_anterior.ckpt
+            enviar progresso_anterior.ckpt || echo "::warning::Não consegui guardar a cópia anterior."
+            rm -f progresso_anterior.ckpt
+          fi
+          enviar progresso.ckpt
+          echo "CKPT=progresso.ckpt" >> $GITHUB_ENV
+          echo "EPOCA=$(basename "$NOVO")" >> $GITHUB_ENV
+
+      - name: Gerar o modelo da voz
+        run: |
+          set -e
+          python -m piper_train.export_onnx "$CKPT" "$VOZ.onnx"
+          curl -L --fail -o faber.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-pt_BR-faber-medium.tar.bz2
+          tar xjf faber.tar.bz2
+          cp vits-piper-pt_BR-faber-medium/tokens.txt tokens.txt
+          cp treino/config.json "$VOZ.onnx.json"
+          cat > meta.py <<'PY_EOF'
+          import onnx, sys
+          base = onnx.load(sys.argv[2], load_external_data=False)
+          m = onnx.load(sys.argv[1])
+          del m.metadata_props[:]
+          for p in base.metadata_props:
+              q = m.metadata_props.add(); q.key = p.key; q.value = p.value
+          print("Informações copiadas da voz Faber:", {p.key: p.value for p in m.metadata_props})
+          onnx.save(m, sys.argv[1])
+          PY_EOF
+          FABER_ONNX=$(ls vits-piper-pt_BR-faber-medium/*.onnx | head -1)
+          echo "Modelo Faber de referência: $FABER_ONNX"
+          python meta.py "$VOZ.onnx" "$FABER_ONNX"
+
+      - name: Gerar o áudio de teste
+        continue-on-error: true
+        run: |
+          cat > teste.py <<'PY_EOF'
+          import json, numpy as np, soundfile as sf
+          import os
+          voz = os.environ["VOZ"]
+          texto = ("Olá! Eu sou a voz " + voz + ", treinada no Variante de Voz TTS, diferente dos normais. "
+                   "Botão. Marcado. Não marcado. Mensagem nova do WhatsApp. "
+                   "Bateria em oitenta por cento. Hoje é quinta-feira, dez de dezembro.")
+          feito = False
+          try:
+              import sherpa_onnx
+              cfg = sherpa_onnx.OfflineTtsConfig(model=sherpa_onnx.OfflineTtsModelConfig(
+                  vits=sherpa_onnx.OfflineTtsVitsModelConfig(
+                      model=voz + ".onnx", tokens="tokens.txt",
+                      data_dir="vits-piper-pt_BR-faber-medium/espeak-ng-data"),
+                  num_threads=2))
+              a = sherpa_onnx.OfflineTts(cfg).generate(texto, sid=0, speed=1.0)
+              if len(a.samples) > 0:
+                  sf.write("teste.wav", np.array(a.samples, dtype=np.float32), 22050, subtype="PCM_16")
+                  print("Áudio de teste feito pelo motor sherpa-onnx, o mesmo do aplicativo")
+                  feito = True
+          except Exception as e:
+              print("sherpa-onnx não leu:", e)
+          if not feito:
+              import onnxruntime as ort
+              from piper_phonemize import phonemize_espeak
+              cfg = json.load(open(voz + ".onnx.json"))
+              mapa = cfg["phoneme_id_map"]
+              ids = list(mapa["^"]) + list(mapa["_"])
+              for frase in phonemize_espeak(texto, "pt-br"):
+                  for f in frase:
+                      if f in mapa:
+                          ids += list(mapa[f]) + list(mapa["_"])
+              ids += list(mapa["$"])
+              s = ort.InferenceSession(voz + ".onnx")
+              x = np.array([ids], dtype=np.int64)
+              y = s.run(None, {"input": x, "input_lengths": np.array([x.shape[1]], dtype=np.int64),
+                               "scales": np.array([0.667, 1.0, 0.8], dtype=np.float32)})[0]
+              sf.write("teste.wav", y.squeeze().astype(np.float32), 22050, subtype="PCM_16")
+              print("Áudio de teste feito direto pelo modelo")
+          PY_EOF
+          python teste.py
+          cp teste.wav "teste-rodada-$RODADA.wav"
+
+      - name: Guardião da qualidade (só publica se a voz não piorou)
+        continue-on-error: true
+        run: |
+          echo "1" > publicar.txt
+          rm -rf /tmp/notas && mkdir -p /tmp/notas
+          gh release download "treino-$VOZ-progresso" -p melhor_nota.txt -D /tmp/notas >/dev/null 2>&1 || true
+          if [ ! -s /tmp/notas/melhor_nota.txt ]; then
+            # primeira conferência desta voz: mede também a voz que já está publicada, para comparar
+            mkdir -p /tmp/publicada
+            gh release download "voz-$VOZ" -p "$VOZ.onnx" -D /tmp/publicada >/dev/null 2>&1 || true
+          fi
+          cat > nota.py <<'PY_EOF'
+          import os, sys, re, difflib, numpy as np, soundfile as sf
+          voz = os.environ["VOZ"]
+          frases = ["Mensagem nova de Maria no grupo da família.",
+                    "Toque duas vezes para abrir a conversa.",
+                    "O tempo hoje está bom para caminhar no parque.",
+                    "Bateria fraca, conecte o carregador.",
+                    "Amanhã vamos visitar os amigos na igreja.",
+                    "A voz está clara, firme e agradável de ouvir."]
+          def falar(modelo, texto, saida):
+              import sherpa_onnx
+              cfg = sherpa_onnx.OfflineTtsConfig(model=sherpa_onnx.OfflineTtsModelConfig(
+                  vits=sherpa_onnx.OfflineTtsVitsModelConfig(model=modelo, tokens="tokens.txt",
+                      data_dir="vits-piper-pt_BR-faber-medium/espeak-ng-data"), num_threads=2))
+              a = sherpa_onnx.OfflineTts(cfg).generate(texto, sid=0, speed=1.0)
+              sf.write(saida, np.array(a.samples, dtype=np.float32), 22050, subtype="PCM_16")
+          def limpar(t):
+              t = t.lower()
+              t = re.sub(r"[^a-záàâãéêíóôõúç ]", " ", t)
+              return t.split()
+          from faster_whisper import WhisperModel
+          ouvido = WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=4)
+          def nota(modelo):
+              certas = total = 0
+              for i, f in enumerate(frases):
+                  w = f"/tmp/notas/f{i}.wav"
+                  falar(modelo, f, w)
+                  segs, _ = ouvido.transcribe(w, language="pt", beam_size=5)
+                  ouvi = limpar(" ".join(s.text for s in segs))
+                  ref = limpar(f)
+                  sm = difflib.SequenceMatcher(None, ref, ouvi)
+                  certas += sum(b.size for b in sm.get_matching_blocks())
+                  total += len(ref)
+              return 100.0 * certas / max(1, total)
+          nova = nota(voz + ".onnx")
+          melhor, rodada_melhor = None, None
+          if os.path.exists("/tmp/notas/melhor_nota.txt"):
+              p = open("/tmp/notas/melhor_nota.txt").read().split()
+              melhor, rodada_melhor = float(p[0]), p[1]
+          elif os.path.exists(f"/tmp/publicada/{voz}.onnx"):
+              try:
+                  melhor, rodada_melhor = nota(f"/tmp/publicada/{voz}.onnx"), "publicada antes"
+              except Exception as e:
+                  print("Não consegui medir a voz publicada:", e)
+          rod = os.environ["RODADA"]
+          if melhor is None or nova >= melhor - 2.0:
+              publicar = True
+              msg = f"Nota de clareza da rodada {rod}: {nova:.0f}%" + (f" (a melhor era {melhor:.0f}%, da rodada {rodada_melhor})" if melhor is not None else "") + ". Voz publicada no motor."
+              if melhor is None or nova > melhor:
+                  open("melhor_nota.txt", "w").write(f"{nova:.1f} {rod}\n")
+          else:
+              publicar = False
+              msg = (f"Nota de clareza da rodada {rod}: {nova:.0f}%, pior que a melhor ({melhor:.0f}%, rodada {rodada_melhor}). "
+                     "Esta rodada NÃO foi publicada: o motor continua com a melhor voz. O treino segue normalmente.")
+          print(msg)
+          open("publicar.txt", "w").write("1" if publicar else "0")
+          open("qualidade.txt", "w", encoding="utf-8").write(msg)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(msg + "\n")
+          PY_EOF
+          python nota.py || { echo "1" > publicar.txt; echo "Guardião: não consegui medir a nota nesta rodada; publicada como antes." > qualidade.txt; }
+          [ -f melhor_nota.txt ] && gh release upload "treino-$VOZ-progresso" melhor_nota.txt --clobber || true
+          # Relatório da rodada para o diagnóstico do Paulão Clone (Meus treinos lê este arquivo)
+          {
+            [ -f dados/limpeza.txt ] && cat dados/limpeza.txt
+            [ -f conferencia.txt ] && cat conferencia.txt
+            [ -f qualidade.txt ] && cat qualidade.txt
+          } | tr '\n' ' ' > limpeza.txt
+          [ -s limpeza.txt ] && gh release upload "treino-$VOZ-progresso" limpeza.txt --clobber || true
+
+      - name: Publicar a voz desta rodada
+        run: |
+          set -e
+          if [ "$(cat publicar.txt 2>/dev/null)" = "0" ]; then
+            gh release view "voz-$VOZ" >/dev/null 2>&1 && [ -f "teste-rodada-$RODADA.wav" ] && \
+              gh release upload "voz-$VOZ" "teste-rodada-$RODADA.wav" --clobber || true
+            echo "Rodada $RODADA não publicada: a voz que está no motor continua a melhor."
+            exit 0
+          fi
+          gh release view "voz-$VOZ" >/dev/null 2>&1 || \
+            gh release create "voz-$VOZ" --title "Voz $VOZ" --notes "Modelo da voz $VOZ e um áudio de teste de cada rodada do treino." --latest=false
+          ARQS="$VOZ.onnx $VOZ.onnx.json tokens.txt"
+          [ -f "teste-rodada-$RODADA.wav" ] && ARQS="$ARQS teste-rodada-$RODADA.wav"
+          gh release upload "voz-$VOZ" $ARQS --clobber
+          echo "Rodada $RODADA de $TOTAL concluída. ${EPOCA:-}"
+
+      - name: Começar a próxima rodada ou compilar o motor
+        run: |
+          # O total de rodadas pode ter mudado pelo Paulão Clone (botão Total de rodadas, em Meus treinos).
+          rm -rf /tmp/alvo && mkdir -p /tmp/alvo
+          if gh release download "treino-$VOZ-progresso" -p alvo.txt -D /tmp/alvo >/dev/null 2>&1; then
+            ALVO=$(tr -dc '0-9' < /tmp/alvo/alvo.txt)
+            if [ -n "$ALVO" ] && [ "$ALVO" -ge "$RODADA" ] && [ "$ALVO" -le 60 ] && [ "$ALVO" != "$TOTAL" ]; then
+              echo "Total de rodadas mudado pelo Paulão Clone: de $TOTAL para $ALVO."
+              TOTAL=$ALVO
+            fi
+          fi
+          if [ "$RODADA" -lt "$TOTAL" ]; then SIT=feita; else SIT=concluido; fi
+          echo "$VOZ $PACOTE $RODADA $TOTAL $TENTATIVA $SIT" > estado.txt
+          gh release upload "treino-$VOZ-progresso" estado.txt --clobber || true
+          if [ "$RODADA" -lt "$TOTAL" ]; then
+            gh workflow run treinar_voz.yml -f voz="$VOZ" -f pacote="$PACOTE" -f rodada=$((RODADA + 1)) -f total=$TOTAL -f tentativa=1
+            echo "Próxima rodada: $((RODADA + 1))"
+            MOTIVO="Voz $VOZ com o treino da rodada $RODADA de $TOTAL"
+          else
+            echo "Treino completo: $TOTAL rodadas."
+            MOTIVO="Voz $VOZ treinada, $TOTAL rodadas"
+          fi
+          # Ao fim de cada rodada, o motor Variante ganha uma versão nova com a voz atualizada.
+          # Se o guardião não publicou a rodada, o motor fica como está: nada para compilar.
+          if [ "$(cat publicar.txt 2>/dev/null)" = "0" ]; then
+            echo "Voz desta rodada não publicada; o motor continua com a melhor voz, sem compilar."
+          elif gh workflow run compilar_variante_auto.yml -f motivo="$MOTIVO"; then
+            echo "Compilação do motor Variante iniciada."
+          else
+            echo "::warning::Não achei o compilar_variante_auto.yml. Compile o motor à mão."
+          fi
+
+      - name: Repetir esta rodada sozinho, se deu erro
+        if: failure()
+        run: |
+          if [ -f "$GITHUB_WORKSPACE/sem_repetir" ]; then
+            echo "$VOZ $PACOTE $RODADA $TOTAL $TENTATIVA pacote_ruim" > estado.txt
+            gh release upload "treino-$VOZ-progresso" estado.txt --clobber || true
+            echo "::error::O problema está no pacote, então repetir não adianta. Copie o erro pelo Paulão Clone, em Meus treinos."
+          elif [ "$TENTATIVA" -lt 3 ]; then
+            gh workflow run treinar_voz.yml -f voz="$VOZ" -f pacote="$PACOTE" -f rodada=$RODADA -f total=$TOTAL -f tentativa=$((TENTATIVA + 1))
+            echo "::warning::A rodada $RODADA deu erro. Ela começa de novo sozinha, tentativa $((TENTATIVA + 1)) de 3. O progresso salvo não se perde."
+          else
+            echo "::error::A rodada $RODADA deu erro 3 vezes. Copie o erro pelo Paulão Clone, em Meus treinos."
+          fi
