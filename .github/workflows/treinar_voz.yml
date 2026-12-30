@@ -326,7 +326,14 @@ jobs:
           fi
           echo "$RES" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "$RES" > limpeza.txt
-          gh release upload "treino-$VOZ-progresso" limpeza.txt --clobber || true
+          # O relatório mostra também a conferência e a nota da rodada anterior, até esta rodada terminar.
+          rm -rf /tmp/ant && mkdir -p /tmp/ant
+          for F in conferencia.txt qualidade.txt; do
+            gh release download "treino-$VOZ-progresso" -p "$F" -D /tmp/ant >/dev/null 2>&1 || true
+          done
+          { cat limpeza.txt; [ -f /tmp/ant/conferencia.txt ] && cat /tmp/ant/conferencia.txt; [ -f /tmp/ant/qualidade.txt ] && cat /tmp/ant/qualidade.txt; } | tr '\n' ' ' > /tmp/ant/rel.txt
+          cp /tmp/ant/rel.txt /tmp/ant/limpeza.txt
+          gh release upload "treino-$VOZ-progresso" /tmp/ant/limpeza.txt --clobber || true
           rm -rf limpos rnn.rnnn resultado_limpeza.txt
 
       - name: Escrever o texto dos pedaços de áudio importado (transcrição)
@@ -775,7 +782,13 @@ jobs:
                     "O tempo hoje está bom para caminhar no parque.",
                     "Bateria fraca, conecte o carregador.",
                     "Amanhã vamos visitar os amigos na igreja.",
-                    "A voz está clara, firme e agradável de ouvir."]
+                    "A voz está clara, firme e agradável de ouvir.",
+                    "Você tem três mensagens não lidas.",
+                    "Ligação perdida de um número desconhecido.",
+                    "O culto começa às sete horas da noite.",
+                    "Abra o aplicativo e escolha a opção desejada.",
+                    "Hoje é quarta-feira, trinta de dezembro.",
+                    "Obrigado por ouvir, até a próxima."]
           def falar(modelo, texto, saida):
               import sherpa_onnx
               cfg = sherpa_onnx.OfflineTtsConfig(model=sherpa_onnx.OfflineTtsModelConfig(
@@ -817,10 +830,13 @@ jobs:
               msg = f"Nota de clareza da rodada {rod}: {nova:.0f}%" + (f" (a melhor era {melhor:.0f}%, da rodada {rodada_melhor})" if melhor is not None else "") + ". Voz publicada no motor."
               if melhor is None or nova > melhor:
                   open("melhor_nota.txt", "w").write(f"{nova:.1f} {rod}\n")
+              else:
+                  open("melhor_nota.txt", "w").write(f"{melhor:.1f} {rodada_melhor}\n")
           else:
               publicar = False
               msg = (f"Nota de clareza da rodada {rod}: {nova:.0f}%, pior que a melhor ({melhor:.0f}%, rodada {rodada_melhor}). "
                      "Esta rodada NÃO foi publicada: o motor continua com a melhor voz. O treino segue normalmente.")
+              open("melhor_nota.txt", "w").write(f"{melhor:.1f} {rodada_melhor}\n")
           print(msg)
           open("publicar.txt", "w").write("1" if publicar else "0")
           open("qualidade.txt", "w", encoding="utf-8").write(msg)
@@ -836,6 +852,8 @@ jobs:
             [ -f qualidade.txt ] && cat qualidade.txt
           } | tr '\n' ' ' > limpeza.txt
           [ -s limpeza.txt ] && gh release upload "treino-$VOZ-progresso" limpeza.txt --clobber || true
+          [ -f qualidade.txt ] && gh release upload "treino-$VOZ-progresso" qualidade.txt --clobber || true
+          [ -f conferencia.txt ] && gh release upload "treino-$VOZ-progresso" conferencia.txt --clobber || true
 
       - name: Publicar a voz desta rodada
         run: |
