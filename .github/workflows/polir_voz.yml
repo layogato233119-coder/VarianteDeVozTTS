@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       voz:
-        description: "Nome da voz que já terminou o treino (por exemplo: muse tronco honesto)"
+        description: "Nome da voz que já terminou o treino (por exemplo: muse tronco honesto), ou todas"
         required: true
       rodadas:
         description: "Quantas rodadas de polimento"
@@ -16,6 +16,10 @@ on:
 permissions:
   contents: write
   actions: write
+
+concurrency:
+  group: polir-voz
+  cancel-in-progress: false
 
 jobs:
   polir:
@@ -29,12 +33,70 @@ jobs:
       - name: Achar a voz e começar o polimento
         run: |
           set -e
-          # transforma "Muse Tronco Honesto" em palavras: muse tronco honesto
+          TAGS=$(gh release list --limit 300 --json tagName -q '.[].tagName' | grep '^treino-.*-progresso$' | sed 's/^treino-//; s/-progresso$//')
+          situacao() {  # escreve "RODADA PACOTE SIT" da voz, ou nada
+            rm -rf e && mkdir -p e
+            gh release download "treino-$1-progresso" -p estado.txt -D e >/dev/null 2>&1 || return 0
+            read V PAC ROD TOT TEN SIT < e/estado.txt || true
+            echo "$ROD $PAC $SIT"
+          }
+          comecar() {  # começa o polimento de uma voz pronta; volta 1 se ela não puder agora
+            local VOZ="$1" R PAC SIT NOVO
+            read R PAC SIT <<< "$(situacao "$VOZ")"
+            if [ "$SIT" != "concluido" ]; then
+              echo "A voz $VOZ não está pronta agora (rodada ${R:-?}, ${SIT:-sem estado}). Fica para depois."
+              return 1
+            fi
+            NOVO=$((R + MAIS)); [ $NOVO -gt 60 ] && NOVO=60
+            if [ $NOVO -le $R ]; then echo "A voz $VOZ já está no máximo de 60 rodadas."; return 1; fi
+            echo "$NOVO" > alvo.txt
+            gh release upload "treino-$VOZ-progresso" alvo.txt --clobber
+            gh workflow run treinar_voz.yml -f voz="$VOZ" -f pacote="$PAC" -f rodada=$((R + 1)) -f total=$NOVO -f tentativa=1
+            echo "Polimento da voz $VOZ começou: rodadas $((R + 1)) a $NOVO." | tee -a "$GITHUB_STEP_SUMMARY"
+            return 0
+          }
+          guardar_fila() {  # guarda as vozes que faltam, uma depois da outra
+            gh release view polimento-fila >/dev/null 2>&1 || \
+              gh release create polimento-fila --title "Fila do polimento" --notes "Vozes esperando o polimento, uma de cada vez. Não apague." --prerelease
+            { echo "rodadas=$MAIS"; for V in "$@"; do echo "$V"; done; } > fila.txt
+            gh release upload polimento-fila fila.txt --clobber
+            echo "Na fila do polimento: $# vozes." | tee -a "$GITHUB_STEP_SUMMARY"
+          }
+          andar_fila() {  # começa a primeira voz da lista que puder; o resto fica na fila
+            local RESTO=("$@")
+            while [ ${#RESTO[@]} -gt 0 ]; do
+              local V="${RESTO[0]}"; RESTO=("${RESTO[@]:1}")
+              if comecar "$V"; then guardar_fila "${RESTO[@]}"; return 0; fi
+            done
+            guardar_fila
+            echo "Fila do polimento terminada." | tee -a "$GITHUB_STEP_SUMMARY"
+          }
+          if [ "$PEDIDA" = "fila" ]; then
+            rm -rf f && mkdir -p f
+            gh release download polimento-fila -p fila.txt -D f >/dev/null 2>&1 || { echo "Sem fila de polimento."; exit 0; }
+            M=$(grep '^rodadas=' f/fila.txt | cut -d= -f2); [ -n "$M" ] && MAIS=$M
+            mapfile -t LISTA < <(grep -v '^rodadas=' f/fila.txt | grep -v '^$' || true)
+            [ ${#LISTA[@]} -eq 0 ] && { echo "Fila do polimento vazia."; exit 0; }
+            andar_fila "${LISTA[@]}"
+            exit 0
+          fi
+          if [ "$(echo "$PEDIDA" | tr 'A-Z' 'a-z' | tr -d ' ')" = "todas" ]; then
+            LISTA=()
+            for V in $TAGS; do
+              read R PAC SIT <<< "$(situacao "$V")"
+              [ "$SIT" = "concluido" ] && [ "${R:-0}" -lt 60 ] && LISTA+=("$V")
+            done
+            echo "Vozes prontas para polir: ${LISTA[*]:-nenhuma}"
+            [ ${#LISTA[@]} -eq 0 ] && { echo "::error::Nenhuma voz pronta para polir agora."; exit 1; }
+            andar_fila "${LISTA[@]}"
+            exit 0
+          fi
+          # Uma voz só: transforma "Muse Tronco Honesto" em palavras: muse tronco honesto
           PALAVRAS=$(python3 -c "import unicodedata,os,re;t=unicodedata.normalize('NFD',os.environ['PEDIDA']).encode('ascii','ignore').decode().lower();print(' '.join(re.findall(r'[a-z0-9]+',t)))")
           echo "Procurando a voz: $PALAVRAS"
-          TAGS=$(gh release list --limit 300 --json tagName -q '.[].tagName' | grep '^treino-.*-progresso$' | sed 's/^treino-//; s/-progresso$//')
           ACHADAS=""
           for V in $TAGS; do
+            [ "$V" = "$(echo $PALAVRAS | tr ' ' '-')" ] && { ACHADAS=" $V"; break; }
             OK=1
             for P in $PALAVRAS; do echo "$V" | tr '-' ' ' | grep -qw "$P" || OK=0; done
             [ $OK = 1 ] && ACHADAS="$ACHADAS $V"
@@ -46,19 +108,8 @@ jobs:
             exit 1
           fi
           VOZ=$(echo $ACHADAS)
-          echo "Voz: $VOZ"
-          mkdir -p e
-          gh release download "treino-$VOZ-progresso" -p estado.txt -D e
-          read V PACOTE RODADA TOTAL TENTATIVA SIT < e/estado.txt
-          echo "Situação: rodada $RODADA de $TOTAL ($SIT)"
-          if [ "$SIT" != "concluido" ]; then
-            echo "::error::A voz $VOZ ainda está treinando (rodada $RODADA de $TOTAL). O polimento é para voz que já terminou."
+          if ! comecar "$VOZ"; then
+            echo "::error::A voz $VOZ não pode ser polida agora: o polimento é para voz que já terminou o treino."
             exit 1
           fi
-          NOVO=$((RODADA + MAIS)); [ $NOVO -gt 60 ] && NOVO=60
-          if [ $NOVO -le $RODADA ]; then echo "::error::A voz já está no máximo de 60 rodadas."; exit 1; fi
-          echo "$NOVO" > alvo.txt
-          gh release upload "treino-$VOZ-progresso" alvo.txt --clobber
-          gh workflow run treinar_voz.yml -f voz="$VOZ" -f pacote="$PACOTE" -f rodada=$((RODADA + 1)) -f total=$NOVO -f tentativa=1
-          echo "Polimento da voz $VOZ começou: rodadas $((RODADA + 1)) a $NOVO." | tee -a "$GITHUB_STEP_SUMMARY"
           echo "Em cada rodada: Limpeza com IA, conferência dos pedaços e guardião da qualidade (só publica se não piorar)." | tee -a "$GITHUB_STEP_SUMMARY"

@@ -892,6 +892,10 @@ jobs:
           else
             echo "Treino completo: $TOTAL rodadas."
             MOTIVO="Voz $VOZ treinada, $TOTAL rodadas"
+            # Fim de um polimento: começa a próxima voz da fila do polimento (botão Polir: Todas as vozes).
+            if [ "$RODADA" -gt 30 ] && gh release view polimento-fila >/dev/null 2>&1; then
+              gh workflow run polir_voz.yml -f voz=fila -f rodadas=15 && echo "Fila do polimento: chamando a próxima voz." || true
+            fi
           fi
           # Ao fim de cada rodada, o motor Variante ganha uma versão nova com a voz atualizada.
           # Se o guardião não publicou a rodada, o motor fica como está: nada para compilar.

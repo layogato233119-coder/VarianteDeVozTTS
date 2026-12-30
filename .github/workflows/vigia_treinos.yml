@@ -116,7 +116,7 @@ jobs:
               NOVO_TOT=${VALOR:-24}
               [ -z "$NOVO_TOT" ] && NOVO_TOT=24
               if [ "$NOVO_TOT" -lt 1 ]; then NOVO_TOT=24; fi
-              if [ "$NOVO_TOT" -gt 40 ]; then NOVO_TOT=40; fi
+              if [ "$NOVO_TOT" -gt 60 ]; then NOVO_TOT=60; fi
               # Se a voz está treinando, cancela a rodada e espera ela terminar de verdade
               # (os passos finais dela ainda gravam arquivos), antes de apagar o progresso.
               gh run list --workflow treinar_voz.yml --limit 60 --json databaseId,status,displayTitle \
@@ -156,7 +156,7 @@ jobs:
             # Total pedido pelo Paulão Clone.
             if [ "$ACAO" = "total" ] && [ -n "$VALOR" ]; then
               if [ "$VALOR" -lt "$ROD" ]; then VALOR=$ROD; fi
-              if [ "$VALOR" -gt 40 ]; then VALOR=40; fi
+              if [ "$VALOR" -gt 60 ]; then VALOR=60; fi
               echo "$VALOR" > alvo.txt
               gh release upload "$TAG" alvo.txt --clobber
               echo "$VOZ: total de rodadas mudado para $VALOR."
