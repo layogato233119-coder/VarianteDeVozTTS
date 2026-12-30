@@ -182,6 +182,8 @@ jobs:
                   k, v = l.rstrip("\r\n").split("=", 1)
                   info[k.strip()] = v.strip()
           base, tipo = info.get("base", "padrao"), info.get("tipo", "")
+          if base == "padrao" and int(os.environ.get("RODADA", "0") or 0) > 30:
+              base = "auto"  # polimento de voz pronta: descobre se a voz é aguda ou grave
           f0 = 0.0
           if base == "auto":
               arqs = sorted(f for f in os.listdir("wavs") if f.endswith(".wav"))
@@ -231,10 +233,11 @@ jobs:
       - name: Limpeza com IA (só quando o Paulão Clone pede)
         run: |
           cd dados
-          if ! grep -q '^limpeza_ia=sim' info.txt 2>/dev/null; then
+          if ! grep -q '^limpeza_ia=sim' info.txt 2>/dev/null && [ "${RODADA:-0}" -le 30 ]; then
             echo "Limpeza com IA: não pedida neste pacote."
             exit 0
           fi
+          [ "${RODADA:-0}" -gt 30 ] && echo "Polimento (rodada $RODADA): Limpeza com IA ligada para esta voz pronta."
           command -v ffmpeg >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg; } || true
           if ! command -v ffmpeg >/dev/null; then
             echo "::warning::Sem ffmpeg nesta máquina. O treino segue com o áudio como veio."
@@ -263,7 +266,7 @@ jobs:
           cat > "$GITHUB_WORKSPACE/avaliar_limpeza.py" <<'PY_EOF'
           import os, sys, wave, numpy as np
           regua, aplicar = float(sys.argv[1]), sys.argv[2] == "aplicar"
-          fora, bons, total = [], 0, 0
+          fora, bons, total, mantidos = [], 0, 0, 0
           novos = {}
           for nome in sorted(os.listdir("limpos")):
               orig, novo = os.path.join("wavs", nome), os.path.join("limpos", nome)
@@ -280,9 +283,17 @@ jobs:
               total += 1
               if np.mean(np.abs(a) >= 0.99) > 0.002:
                   fora.append((nome, "estourado")); continue
-              esp = np.abs(np.fft.rfft(b * np.hanning(len(b)))) ** 2
-              freq = np.fft.rfftfreq(len(b), 1.0 / taxa)
-              if esp[freq > 3000].sum() / (esp[freq > 80].sum() + 1e-12) < regua:
+              def agudos(x, tx):
+                  e = np.abs(np.fft.rfft(x * np.hanning(len(x)))) ** 2
+                  f = np.fft.rfftfreq(len(x), 1.0 / tx)
+                  return e[f > 3000].sum() / (e[f > 80].sum() + 1e-12)
+              if agudos(b, taxa) < regua:
+                  with wave.open(orig) as w:
+                      taxa_o = w.getframerate()
+                  if len(a) >= taxa_o // 4 and agudos(a, taxa_o) >= regua:
+                      # O pedaço era bom; quem abafou foi a limpeza. Fica o pedaço como veio, sem perder a frase.
+                      mantidos += 1; bons += 1
+                      continue
                   fora.append((nome, "abafado")); continue
               rms = float(np.sqrt(np.mean(b ** 2))) + 1e-9
               g = min(0.1 / rms, 0.95 / (float(np.max(np.abs(b))) + 1e-9), 8.0)
@@ -290,7 +301,7 @@ jobs:
               bons += 1
           pct = 100.0 * len(fora) / max(1, total)
           est = sum(1 for _, m in fora if m == "estourado")
-          print(f"{bons} pedaços bons, {est} estourados, {len(fora) - est} abafados ({pct:.0f}% de fora)")
+          print(f"{bons} pedaços bons ({mantidos} sem limpeza, porque a limpeza os abafava), {est} estourados, {len(fora) - est} abafados ({pct:.0f}% de fora)")
           if not aplicar and pct > 15:
               sys.exit(3)
           for orig, (taxa, c) in novos.items():
@@ -299,7 +310,8 @@ jobs:
                   w.writeframes((c * 32767).astype(np.int16).tobytes())
           for nome, _ in fora:
               os.remove(os.path.join("wavs", nome))
-          open("resultado_limpeza.txt", "w").write(f"{bons} pedaços limpos, {est} estourados e {len(fora) - est} abafados deixados de fora")
+          extra = f" ({mantidos} ficaram como vieram, porque a limpeza os abafava)" if mantidos else ""
+          open("resultado_limpeza.txt", "w").write(f"{bons} pedaços bons{extra}, {est} estourados e {len(fora) - est} abafados deixados de fora")
           PY_EOF
           if [ "$PERFIL" != "neutro" ] && limpar "$GRAVE" "$REGUA" conferir; then
             RES="Limpeza com IA ($NOME_IA) certa para a voz $PERFIL${TIPO:+ ($TIPO)}: $(cat resultado_limpeza.txt)."
@@ -396,6 +408,40 @@ jobs:
           open("dados/metadata.csv", "w", encoding="utf-8").write("".join(ok))
           print(f"Frases com áudio: {len(ok)} de {len(ls)}")
           PY_EOF
+          # Conferência dos pedaços: texto que não combina com o tamanho do áudio é transcrição errada.
+          python - <<'PY_EOF' || echo "Conferência dos pedaços: falhou; o treino segue com todos os pedaços." > conferencia.txt
+          import os, wave, statistics
+          ls = [l for l in open("dados/metadata.csv", encoding="utf-8") if l.strip()]
+          med = []
+          for l in ls:
+              p = l.rstrip("\n").split("|")
+              txt = p[-1].strip()
+              try:
+                  with wave.open(os.path.join("dados/wavs", p[0] + ".wav")) as w:
+                      dur = w.getnframes() / float(w.getframerate())
+              except Exception:
+                  dur = 0
+              letras = sum(1 for ch in txt if ch.isalnum())
+              med.append((l, letras, dur, letras / dur if dur > 0.3 else 0))
+          vel = [m[3] for m in med if m[3] > 0]
+          if len(vel) < 20:
+              raise SystemExit(0)
+          mediana = statistics.median(vel)
+          lo, hi = max(5.0, mediana * 0.55), min(30.0, mediana * 1.7)
+          bons = [m for m in med if m[1] >= 3 and lo <= m[3] <= hi]
+          fora = len(med) - len(bons)
+          if fora > len(med) * 0.15:
+              msg = (f"Conferência dos pedaços: {fora} de {len(med)} pareciam com o texto errado, mais que 15%; "
+                     "para não perder voz, o treino usou todos.")
+          else:
+              open("dados/metadata.csv", "w", encoding="utf-8").write("".join(m[0] for m in bons))
+              msg = (f"Conferência dos pedaços: {len(bons)} certos, {fora} com o texto errado deixados de fora "
+                     f"(fala normal desta voz: {mediana:.0f} letras por segundo).")
+          print(msg)
+          open("conferencia.txt", "w", encoding="utf-8").write(msg)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(msg + "\n")
+          PY_EOF
           python -m piper_train.preprocess \
             --language pt-br \
             --input-dir dados \
@@ -480,25 +526,39 @@ jobs:
             DOADORA=""; TIPO_BASE=""
             [ "$PERFIL" = "aguda" ] && { DOADORA="muse-caderno-polido"; TIPO_BASE="feminina"; }
             [ "$PERFIL" = "grave" ] && { DOADORA="muse-tronco-honesto"; TIPO_BASE="masculina"; }
+            [ -z "$DOADORA" ] && BASE_NOME="Faber (voz base de sempre; a voz não pareceu nem aguda nem grave: ${PERFIL:-sem medida})"
             if [ -n "$DOADORA" ] && [ "$DOADORA" != "$VOZ" ]; then
-              mkdir -p doadora
-              if gh release download "treino-$DOADORA-progresso" -p "progresso.ckpt" -D doadora 2>/dev/null \
-                 && python "$GITHUB_WORKSPACE/conferir_ckpt.py" doadora/progresso.ckpt \
-                 && python - doadora/progresso.ckpt ponto/base.ckpt <<'PY_EOF'
+              MOTIVO_DOA="não achei o progresso dela no GitHub"
+              cat > "$GITHUB_WORKSPACE/combina.py" <<'PY_EOF'
           import sys, torch
           a = torch.load(sys.argv[1], map_location="cpu")["state_dict"]
           b = torch.load(sys.argv[2], map_location="cpu")["state_dict"]
-          iguais = sum(1 for k, v in b.items() if k in a and a[k].shape == v.shape)
-          print(f"A voz {sys.argv[1]} combina com o modelo: {iguais} de {len(b)} pesos")
-          sys.exit(0 if iguais >= len(b) * 0.95 else 1)
+          gb = [k for k in b if k.startswith("model_g.")] or list(b)
+          iguais = sum(1 for k in gb if k in a and a[k].shape == b[k].shape)
+          print(f"A voz doadora combina com o modelo: {iguais} de {len(gb)} pesos da fala")
+          sys.exit(0 if iguais >= len(gb) * 0.95 else 1)
           PY_EOF
-              then
-                mv doadora/progresso.ckpt ponto/base.ckpt
-                BASE_NOME="$DOADORA (voz $TIPO_BASE parecida)"
-              else
-                echo "::warning::A voz $DOADORA não está disponível ou não combina. Começando da Faber."
-              fi
+              for ARQ_DOA in progresso.ckpt progresso_anterior.ckpt; do
+                rm -rf doadora; mkdir -p doadora
+                if ! gh release download "treino-$DOADORA-progresso" -p "$ARQ_DOA" -D doadora; then
+                  echo "Não baixou $ARQ_DOA da voz $DOADORA."; continue
+                fi
+                if ! python "$GITHUB_WORKSPACE/conferir_ckpt.py" "doadora/$ARQ_DOA"; then
+                  MOTIVO_DOA="o progresso dela estava estragado"; continue
+                fi
+                if python "$GITHUB_WORKSPACE/combina.py" "doadora/$ARQ_DOA" ponto/base.ckpt; then
+                  mv "doadora/$ARQ_DOA" ponto/base.ckpt
+                  BASE_NOME="$DOADORA (voz $TIPO_BASE parecida)"
+                  MOTIVO_DOA=""
+                  break
+                fi
+                MOTIVO_DOA="o modelo dela não combina com o treino"
+              done
               rm -rf doadora
+              if [ -n "$MOTIVO_DOA" ]; then
+                BASE_NOME="Faber (voz base de sempre; a $DOADORA não foi usada porque $MOTIVO_DOA)"
+                echo "::warning::$BASE_NOME"
+              fi
             fi
             echo "Ponto de partida da voz nova: $BASE_NOME" | tee -a "$GITHUB_STEP_SUMMARY"
             echo "$BASE_NOME" > base_usada.txt
@@ -696,9 +756,96 @@ jobs:
           python teste.py
           cp teste.wav "teste-rodada-$RODADA.wav"
 
+      - name: Guardião da qualidade (só publica se a voz não piorou)
+        continue-on-error: true
+        run: |
+          echo "1" > publicar.txt
+          rm -rf /tmp/notas && mkdir -p /tmp/notas
+          gh release download "treino-$VOZ-progresso" -p melhor_nota.txt -D /tmp/notas >/dev/null 2>&1 || true
+          if [ ! -s /tmp/notas/melhor_nota.txt ]; then
+            # primeira conferência desta voz: mede também a voz que já está publicada, para comparar
+            mkdir -p /tmp/publicada
+            gh release download "voz-$VOZ" -p "$VOZ.onnx" -D /tmp/publicada >/dev/null 2>&1 || true
+          fi
+          cat > nota.py <<'PY_EOF'
+          import os, sys, re, difflib, numpy as np, soundfile as sf
+          voz = os.environ["VOZ"]
+          frases = ["Mensagem nova de Maria no grupo da família.",
+                    "Toque duas vezes para abrir a conversa.",
+                    "O tempo hoje está bom para caminhar no parque.",
+                    "Bateria fraca, conecte o carregador.",
+                    "Amanhã vamos visitar os amigos na igreja.",
+                    "A voz está clara, firme e agradável de ouvir."]
+          def falar(modelo, texto, saida):
+              import sherpa_onnx
+              cfg = sherpa_onnx.OfflineTtsConfig(model=sherpa_onnx.OfflineTtsModelConfig(
+                  vits=sherpa_onnx.OfflineTtsVitsModelConfig(model=modelo, tokens="tokens.txt",
+                      data_dir="vits-piper-pt_BR-faber-medium/espeak-ng-data"), num_threads=2))
+              a = sherpa_onnx.OfflineTts(cfg).generate(texto, sid=0, speed=1.0)
+              sf.write(saida, np.array(a.samples, dtype=np.float32), 22050, subtype="PCM_16")
+          def limpar(t):
+              t = t.lower()
+              t = re.sub(r"[^a-záàâãéêíóôõúç ]", " ", t)
+              return t.split()
+          from faster_whisper import WhisperModel
+          ouvido = WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=4)
+          def nota(modelo):
+              certas = total = 0
+              for i, f in enumerate(frases):
+                  w = f"/tmp/notas/f{i}.wav"
+                  falar(modelo, f, w)
+                  segs, _ = ouvido.transcribe(w, language="pt", beam_size=5)
+                  ouvi = limpar(" ".join(s.text for s in segs))
+                  ref = limpar(f)
+                  sm = difflib.SequenceMatcher(None, ref, ouvi)
+                  certas += sum(b.size for b in sm.get_matching_blocks())
+                  total += len(ref)
+              return 100.0 * certas / max(1, total)
+          nova = nota(voz + ".onnx")
+          melhor, rodada_melhor = None, None
+          if os.path.exists("/tmp/notas/melhor_nota.txt"):
+              p = open("/tmp/notas/melhor_nota.txt").read().split()
+              melhor, rodada_melhor = float(p[0]), p[1]
+          elif os.path.exists(f"/tmp/publicada/{voz}.onnx"):
+              try:
+                  melhor, rodada_melhor = nota(f"/tmp/publicada/{voz}.onnx"), "publicada antes"
+              except Exception as e:
+                  print("Não consegui medir a voz publicada:", e)
+          rod = os.environ["RODADA"]
+          if melhor is None or nova >= melhor - 2.0:
+              publicar = True
+              msg = f"Nota de clareza da rodada {rod}: {nova:.0f}%" + (f" (a melhor era {melhor:.0f}%, da rodada {rodada_melhor})" if melhor is not None else "") + ". Voz publicada no motor."
+              if melhor is None or nova > melhor:
+                  open("melhor_nota.txt", "w").write(f"{nova:.1f} {rod}\n")
+          else:
+              publicar = False
+              msg = (f"Nota de clareza da rodada {rod}: {nova:.0f}%, pior que a melhor ({melhor:.0f}%, rodada {rodada_melhor}). "
+                     "Esta rodada NÃO foi publicada: o motor continua com a melhor voz. O treino segue normalmente.")
+          print(msg)
+          open("publicar.txt", "w").write("1" if publicar else "0")
+          open("qualidade.txt", "w", encoding="utf-8").write(msg)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(msg + "\n")
+          PY_EOF
+          python nota.py || { echo "1" > publicar.txt; echo "Guardião: não consegui medir a nota nesta rodada; publicada como antes." > qualidade.txt; }
+          [ -f melhor_nota.txt ] && gh release upload "treino-$VOZ-progresso" melhor_nota.txt --clobber || true
+          # Relatório da rodada para o diagnóstico do Paulão Clone (Meus treinos lê este arquivo)
+          {
+            [ -f dados/limpeza.txt ] && cat dados/limpeza.txt
+            [ -f conferencia.txt ] && cat conferencia.txt
+            [ -f qualidade.txt ] && cat qualidade.txt
+          } | tr '\n' ' ' > limpeza.txt
+          [ -s limpeza.txt ] && gh release upload "treino-$VOZ-progresso" limpeza.txt --clobber || true
+
       - name: Publicar a voz desta rodada
         run: |
           set -e
+          if [ "$(cat publicar.txt 2>/dev/null)" = "0" ]; then
+            gh release view "voz-$VOZ" >/dev/null 2>&1 && [ -f "teste-rodada-$RODADA.wav" ] && \
+              gh release upload "voz-$VOZ" "teste-rodada-$RODADA.wav" --clobber || true
+            echo "Rodada $RODADA não publicada: a voz que está no motor continua a melhor."
+            exit 0
+          fi
           gh release view "voz-$VOZ" >/dev/null 2>&1 || \
             gh release create "voz-$VOZ" --title "Voz $VOZ" --notes "Modelo da voz $VOZ e um áudio de teste de cada rodada do treino." --latest=false
           ARQS="$VOZ.onnx $VOZ.onnx.json tokens.txt"
@@ -712,7 +859,7 @@ jobs:
           rm -rf /tmp/alvo && mkdir -p /tmp/alvo
           if gh release download "treino-$VOZ-progresso" -p alvo.txt -D /tmp/alvo >/dev/null 2>&1; then
             ALVO=$(tr -dc '0-9' < /tmp/alvo/alvo.txt)
-            if [ -n "$ALVO" ] && [ "$ALVO" -ge "$RODADA" ] && [ "$ALVO" -le 40 ] && [ "$ALVO" != "$TOTAL" ]; then
+            if [ -n "$ALVO" ] && [ "$ALVO" -ge "$RODADA" ] && [ "$ALVO" -le 60 ] && [ "$ALVO" != "$TOTAL" ]; then
               echo "Total de rodadas mudado pelo Paulão Clone: de $TOTAL para $ALVO."
               TOTAL=$ALVO
             fi
@@ -729,7 +876,10 @@ jobs:
             MOTIVO="Voz $VOZ treinada, $TOTAL rodadas"
           fi
           # Ao fim de cada rodada, o motor Variante ganha uma versão nova com a voz atualizada.
-          if gh workflow run compilar_variante_auto.yml -f motivo="$MOTIVO"; then
+          # Se o guardião não publicou a rodada, o motor fica como está: nada para compilar.
+          if [ "$(cat publicar.txt 2>/dev/null)" = "0" ]; then
+            echo "Voz desta rodada não publicada; o motor continua com a melhor voz, sem compilar."
+          elif gh workflow run compilar_variante_auto.yml -f motivo="$MOTIVO"; then
             echo "Compilação do motor Variante iniciada."
           else
             echo "::warning::Não achei o compilar_variante_auto.yml. Compile o motor à mão."
